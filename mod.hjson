@@ -1,0 +1,11 @@
+name: "autoduct"
+displayName: "AutoDuct System"
+author: "AutoDuct Team"
+description: ""
+  Auto Duct system for Mindustry Android.
+  Requires PC Brain companion app via ADB.
+  Features: Auto-scan, A* pathfinding, smart duct placement.
+version: "1.0"
+minGameVersion: "157"
+dependencies: []
+hidden: false
