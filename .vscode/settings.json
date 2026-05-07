@@ -1,0 +1,4 @@
+{
+    "python.defaultInterpreterPath": "otak/venv/bin/python",
+    "python.terminal.activateEnvInCurrentTerminal": true
+}

@@ -1,0 +1,7 @@
+name: ai-radar-link
+displayName: "[green]AI Radar & Pathfinding[]"
+author: Reyana
+description: "Mod jembatan komunikasi TCP. Mengirimkan data Live Player, Radar Bangunan, dan Matriks Grid A* ke PC (Python)."
+version: 2.0
+minGameVersion: 157
+hidden: true

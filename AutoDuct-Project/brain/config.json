@@ -1,9 +1,0 @@
-{
-  "host": "0.0.0.0",
-  "port": 7777,
-  "buffer_size": 65536,
-  "base_move_cost": 1.0,
-  "turn_cost": 2.0,
-  "wall_hug_bonus": 0.5,
-  "bridge_cost": 5.0
-}
