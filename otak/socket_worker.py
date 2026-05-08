@@ -20,6 +20,7 @@ class SocketWorker(QThread):
     map_started = pyqtSignal(int, int)          # (width, height) saat map_start
     map_chunk_received = pyqtSignal(int, str)   # (y, data_string) per chunk
     map_completed = pyqtSignal()                # Sinyal map selesai
+    area_scan_received = pyqtSignal(dict)       # Data area_scan (tile+bangunan sekitar pemain)
 
     def __init__(self, port=5050, parent=None):
         super().__init__(parent)
@@ -100,6 +101,8 @@ class SocketWorker(QThread):
             self.map_chunk_received.emit(y, parsed['data'])
             if y == self._map_height - 1:
                 self.map_completed.emit()
+        elif tipe == 'area_scan':
+            self.area_scan_received.emit(parsed)
 
     def send_message(self, message):
         """Kirim pesan ke mod (dipanggil dari Main Thread)."""

@@ -86,12 +86,11 @@ class LogisticsOptimizer(QThread):
     # PHASE 1: TCOD DIJKSTRA BASELINE
     # ============================================================
     def _compute_baseline_tcod(self):
-        """Hitung solusi awal menggunakan tcod dijkstra2d + hillclimb2d."""
-        try:
-            import tcod.path
-        except ImportError:
-            self.progress_update.emit("tcod tidak tersedia, fallback ke A* manual...")
-            return self._compute_baseline_manual()
+        """Hitung solusi awal menggunakan tcod dijkstra2d + hillclimb2d.
+        DIBEKUKAN: tcod dijkstra menghasilkan rute zig-zag (berantakan) karena tidak mendukung turn penalty.
+        Kita paksa menggunakan A* manual agar rute selalu lurus dan rapi sejak Phase 1.
+        """
+        return self._compute_baseline_manual()
 
         grid = self.map_env.grid
         w, h = grid.shape

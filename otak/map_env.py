@@ -182,3 +182,172 @@ class MapEnvironment:
                     if abs(loc[0] - gx) <= 2 and abs(loc[1] - gy) <= 2:
                         return tuple(loc)
         return (gx, gy)
+
+    # --- Area Scan Decoder ---
+    # Kode bangunan: PB=Plasma Bore, LPB=Large Plasma Bore, CB=Core Bastion,
+    # TC=Turbine Condenser, SF=Silicon Furnace, BN=Beam Node, CC=Cliff Crusher,
+    # EL=Electrolyzer, OC=Oxidation Chamber, SC=Surge Crucible,
+    # D=Duct, DB=Duct Bridge, BT=Beam Tower
+
+    @staticmethod
+    def decode_rle(rle_str):
+        """Decode Run-Length Encoding string kembali ke string asli.
+        Format: (count)char untuk run >= 3, karakter langsung untuk 1-2.
+        Contoh: '(4)0(3)1(2)2' → '000011122'
+                '01(5)0210' → '010000210'  (satu per satu kecuali run dalam kurung)
+        """
+        return MapEnvironment._decode_rle_robust(rle_str)
+
+    @staticmethod
+    def _decode_rle_robust(rle_str):
+        """Decode RLE format (count)char.
+        Tile values: 0=kosong, 1=solid, 2=bangunan.
+        Karakter di luar '(' langsung dijadikan tile.
+        '(N)c' = ulangi karakter c sebanyak N kali.
+        """
+        result = []
+        i = 0
+        n = len(rle_str)
+        while i < n:
+            if rle_str[i] == '(':
+                # Parse count di dalam kurung
+                i += 1  # Lewati '('
+                num_str = ""
+                while i < n and rle_str[i] != ')':
+                    num_str += rle_str[i]
+                    i += 1
+                if i < n:
+                    i += 1  # Lewati ')'
+                count = int(num_str) if num_str else 1
+                # Karakter berikutnya adalah tile value
+                if i < n:
+                    result.append(rle_str[i] * count)
+                    i += 1
+            else:
+                # Tile tunggal langsung
+                result.append(rle_str[i])
+                i += 1
+        return "".join(result)
+
+    def decode_area_scan(self, data):
+        """Decode data area_scan dari mod menjadi dict terstruktur.
+        
+        Returns:
+            dict dengan keys:
+                cx, cy: posisi pusat pemain (koordinat absolut)
+                x0, y0: pojok kiri-bawah area (koordinat absolut)
+                sw, sh: ukuran area (lebar x tinggi)
+                r: radius scan
+                grid: numpy array (sw, sh) dtype int8, values 0/1/2
+                buildings: list of dict {code, rx, ry, ax, ay, team}
+                    code: kode singkat bangunan
+                    rx,ry: koordinat relatif ke area
+                    ax,ay: koordinat absolut
+                    team: 1=milik pemain, 0=musuh
+        """
+        cx = data['cx']
+        cy = data['cy']
+        x0 = data['x0']
+        y0 = data['y0']
+        sw = data['sw']
+        sh = data['sh']
+        r = data['r']
+
+        # Decode tile RLE
+        raw_tiles = self._decode_rle_robust(data.get('rle', ''))
+        expected = sw * sh
+        # Pad atau trim jika perlu
+        if len(raw_tiles) < expected:
+            raw_tiles += '0' * (expected - len(raw_tiles))
+        elif len(raw_tiles) > expected:
+            raw_tiles = raw_tiles[:expected]
+
+        # Buat grid numpy: data diurutkan baris per baris (y lalu x)
+        grid = np.zeros((sw, sh), dtype=np.int8)
+        for row_y in range(sh):
+            offset = row_y * sw
+            for col_x in range(sw):
+                grid[col_x, row_y] = int(raw_tiles[offset + col_x])
+
+        # Decode bangunan
+        buildings = []
+        bldg_str = data.get('b', '')
+        if bldg_str:
+            for entry in bldg_str.split(';'):
+                parts = entry.split(',')
+                if len(parts) >= 4:
+                    code = parts[0]
+                    rx, ry = int(parts[1]), int(parts[2])
+                    team = int(parts[3])
+                    buildings.append({
+                        'code': code,
+                        'rx': rx, 'ry': ry,           # Relatif ke area
+                        'ax': x0 + rx, 'ay': y0 + ry, # Absolut
+                        'team': team
+                    })
+
+        return {
+            'cx': cx, 'cy': cy,
+            'x0': x0, 'y0': y0,
+            'sw': sw, 'sh': sh,
+            'r': r,
+            'grid': grid,
+            'buildings': buildings
+        }
+
+    def format_area_for_ai(self, scan_result):
+        """Format hasil decode area scan menjadi string ringkas untuk AI.
+        
+        Output dirancang seringkas mungkin tanpa mengorbankan informasi penting:
+        - Header 1 baris: metadata area
+        - Tile grid menggunakan karakter visual: .=kosong █=solid ▓=bangunan
+        - Daftar bangunan dalam format tabel ringkas
+        
+        Returns:
+            str: teks ringkas siap dikirim ke AI
+        """
+        cx, cy = scan_result['cx'], scan_result['cy']
+        x0, y0 = scan_result['x0'], scan_result['y0']
+        sw, sh = scan_result['sw'], scan_result['sh']
+        grid = scan_result['grid']
+        buildings = scan_result['buildings']
+
+        lines = []
+        
+        # Header ringkas
+        lines.append(f"AREA r={scan_result['r']} center=({cx},{cy}) origin=({x0},{y0}) size={sw}x{sh}")
+        
+        # Tile grid visual (render dari atas/y-tertinggi ke bawah/y-terendah)
+        # Karakter: .=kosong(0) #=solid(1) @=bangunan(2)
+        tile_chars = {0: '.', 1: '#', 2: '@'}
+        lines.append("TILES:")
+        for row_y in range(sh - 1, -1, -1):  # Y dari atas ke bawah
+            row = ""
+            for col_x in range(sw):
+                val = int(grid[col_x, row_y])
+                row += tile_chars.get(val, '?')
+            # Tambahkan label Y di kanan setiap 5 baris
+            if (row_y - y0) % 5 == 0 or row_y == sh - 1 or row_y == 0:
+                lines.append(f"{row} y{y0 + row_y}")
+            else:
+                lines.append(row)
+
+        # Daftar bangunan ringkas
+        if buildings:
+            # Kelompokkan berdasarkan kode
+            by_code = {}
+            for b in buildings:
+                code = b['code']
+                if code not in by_code:
+                    by_code[code] = []
+                by_code[code].append(b)
+            
+            lines.append("BLDG:")
+            for code, blist in sorted(by_code.items()):
+                team_mark = lambda b: "+" if b['team'] == 1 else "-"
+                coords = " ".join(f"({b['ax']},{b['ay']}){team_mark(b)}" for b in blist)
+                lines.append(f"  {code}[{len(blist)}]: {coords}")
+        else:
+            lines.append("BLDG: none")
+
+        return "\n".join(lines)

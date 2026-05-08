@@ -272,6 +272,10 @@ class DashboardOtak(QMainWindow):
         self.mod_terhubung = False
         self.map_scan_done = False
         self.bangunan_scan_done = False
+        self.area_scan_result = None    # Hasil decode area_scan terakhir
+        self.area_scan_text = None      # Format teks AI-friendly terakhir
+        self.build_history = []         # Riwayat path yang sudah dibangun di game
+        self.redo_build_history = []    # Riwayat path yang di-undo dari game
 
         self.titik_klik = []
         self.rute_terakhir = []
@@ -299,6 +303,7 @@ class DashboardOtak(QMainWindow):
         self.socket_worker.map_started.connect(self._on_map_started)
         self.socket_worker.map_chunk_received.connect(self._on_map_chunk)
         self.socket_worker.map_completed.connect(self._on_map_completed)
+        self.socket_worker.area_scan_received.connect(self._on_area_scan)
         self.socket_worker.start()
         
         self.timer = QTimer()
@@ -333,6 +338,43 @@ class DashboardOtak(QMainWindow):
     def _on_map_completed(self):
         self.map_scan_done = True
         self.peta_widget.center_camera_on_player()
+
+    def _on_area_scan(self, data):
+        """Handler saat data area_scan diterima dari mod."""
+        try:
+            self.area_scan_result = self.map_env.decode_area_scan(data)
+            self.area_scan_text = self.map_env.format_area_for_ai(self.area_scan_result)
+            print(f"[Area Scan] Diterima: {self.area_scan_result['sw']}x{self.area_scan_result['sh']} tiles, "
+                  f"{len(self.area_scan_result['buildings'])} bangunan")
+            # Cetak preview ke console
+            print(self.area_scan_text)
+        except Exception as e:
+            print(f"[Area Scan] Error decode: {e}")
+            self.area_scan_result = None
+            self.area_scan_text = None
+
+    def request_area_scan(self, radius=20):
+        """Kirim perintah SCAN_AREA ke mod dengan radius tertentu.
+        
+        Args:
+            radius: jarak dari posisi pemain (default 20)
+        
+        Returns:
+            bool: True jika perintah berhasil dikirim
+        """
+        if not self.mod_terhubung:
+            print("[Area Scan] Mod belum terhubung!")
+            return False
+        pesan = f"SCAN_AREA|{radius}" if radius != 20 else "SCAN_AREA"
+        return self.socket_worker.send_message(pesan)
+
+    def get_area_scan_text(self):
+        """Ambil hasil area scan terakhir dalam format teks ringkas untuk AI.
+        
+        Returns:
+            str atau None jika belum ada data
+        """
+        return self.area_scan_text
 
     def keyPressEvent(self, event):
         mod = event.modifiers()
@@ -645,6 +687,22 @@ class DashboardOtak(QMainWindow):
         """)
         self.btn_bangun.clicked.connect(self.bangun_saja)
         l_exec.addWidget(self.btn_bangun)
+        
+        # Tombol Undo/Redo Build Game
+        l_game_ur = QHBoxLayout()
+        self.btn_undo_build = QPushButton("↩️ Undo Build")
+        self.btn_undo_build.setStyleSheet("background-color: #555555; color: white; padding: 6px; border-radius: 5px;")
+        self.btn_undo_build.setEnabled(False)
+        self.btn_undo_build.clicked.connect(self.undo_build)
+        
+        self.btn_redo_build = QPushButton("↪️ Redo Build")
+        self.btn_redo_build.setStyleSheet("background-color: #555555; color: white; padding: 6px; border-radius: 5px;")
+        self.btn_redo_build.setEnabled(False)
+        self.btn_redo_build.clicked.connect(self.redo_build)
+        
+        l_game_ur.addWidget(self.btn_undo_build)
+        l_game_ur.addWidget(self.btn_redo_build)
+        l_exec.addLayout(l_game_ur)
         
         self.lbl_estimasi = QLabel("")
         self.lbl_estimasi.setStyleSheet("color: #AAAAAA; font-size: 11px; margin-top: 5px;")
@@ -1060,8 +1118,41 @@ class DashboardOtak(QMainWindow):
                 self.lbl_astar_log.setText(f"Berhasil mengantre {len(self.rute_terakhir)} Duct!")
                 self.lbl_astar_log.setStyleSheet("color: #00FFFF;")
                 self.btn_bangun.setEnabled(False)
+                
+                # Simpan ke riwayat build untuk fitur Undo
+                self.build_history.append(list(self.rute_terakhir))
+                self.redo_build_history.clear()
+                self.btn_undo_build.setEnabled(True)
+                self.btn_redo_build.setEnabled(False)
             else:
                 self.lbl_astar_log.setText("Gagal mengirim perintah.")
+
+    def undo_build(self):
+        """Menghapus duct terakhir yang baru saja dibangun di game."""
+        if not self.build_history: return
+        last_build = self.build_history.pop()
+        self.redo_build_history.append(last_build)
+        
+        # Ekstrak koordinat x,y dari instruksi "x,y,D,rot"
+        coords = [",".join(p.split(",")[:2]) for p in last_build]
+        pesan = f"BREAK_PATH|{';'.join(coords)}"
+        
+        if self.socket_worker.send_message(pesan):
+            self.lbl_astar_log.setText(f"Undo: Menghapus {len(coords)} blok di game.")
+            self.btn_undo_build.setEnabled(len(self.build_history) > 0)
+            self.btn_redo_build.setEnabled(True)
+
+    def redo_build(self):
+        """Membangun kembali duct yang baru saja di-undo."""
+        if not self.redo_build_history: return
+        last_undo = self.redo_build_history.pop()
+        self.build_history.append(last_undo)
+        
+        pesan = f"BUILD_PATH|{';'.join(last_undo)}"
+        if self.socket_worker.send_message(pesan):
+            self.lbl_astar_log.setText(f"Redo: Membangun kembali {len(last_undo)} duct.")
+            self.btn_redo_build.setEnabled(len(self.redo_build_history) > 0)
+            self.btn_undo_build.setEnabled(True)
 
     def start_adb(self):
         import threading

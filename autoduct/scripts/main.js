@@ -19,8 +19,9 @@ let mapW = 0, mapH = 0, currentMapY = 0;
 let hlStartX = -1, hlStartY = -1;
 let hlEndX = -1, hlEndY = -1;
 
-// Variabel Antrean Bangunan
+// Variabel Antrean Bangunan & Hapus
 let buildQueue = [];
+let breakQueue = [];
 
 // Variabel Path Preview (Jalur Kalkulasi Visual)
 let pathPreview = [];       // Array {x, y, type, rot} untuk render
@@ -64,6 +65,96 @@ function connectToPC() {
                             mapW = Vars.world.width(); mapH = Vars.world.height();
                             currentMapY = 0; isScanningMap = true;
                             if (out != null) out.println("{\"tipe\": \"map_start\", \"width\": " + mapW + ", \"height\": " + mapH + "}");
+                        }
+                        // SCAN_AREA: Ambil tile + bangunan dalam radius dari posisi pemain
+                        // Format: SCAN_AREA atau SCAN_AREA|radius
+                        else if (teks.equals("SCAN_AREA") || teks.startsWith("SCAN_AREA|")) {
+                            let scanRadius = 20;
+                            if (teks.startsWith("SCAN_AREA|")) {
+                                scanRadius = parseInt(teks.substring(10));
+                                if (isNaN(scanRadius) || scanRadius < 1) scanRadius = 20;
+                            }
+                            let unit = Vars.player.unit();
+                            if (unit != null && out != null) {
+                                let cx = Math.round(unit.x / 8);
+                                let cy = Math.round(unit.y / 8);
+                                let ww = Vars.world.width();
+                                let wh = Vars.world.height();
+                                let x0 = Math.max(0, cx - scanRadius);
+                                let y0 = Math.max(0, cy - scanRadius);
+                                let x1 = Math.min(ww - 1, cx + scanRadius);
+                                let y1 = Math.min(wh - 1, cy + scanRadius);
+                                let sw = x1 - x0 + 1;
+                                let sh = y1 - y0 + 1;
+
+                                // Tile encoding: 0=kosong 1=solid 2=bangunan, RLE compressed
+                                // Scan baris per baris (y dari y0 ke y1), tiap baris x dari x0 ke x1
+                                let raw = "";
+                                for (let yy = y0; yy <= y1; yy++) {
+                                    for (let xx = x0; xx <= x1; xx++) {
+                                        let tile = Vars.world.tile(xx, yy);
+                                        if (tile == null) { raw += "1"; }
+                                        else if (tile.build != null) { raw += "2"; }
+                                        else if (tile.solid()) { raw += "1"; }
+                                        else { raw += "0"; }
+                                    }
+                                }
+                                // RLE: "000011122" -> "(4)0(3)1(2)2"
+                                // Format: (count)char untuk run >= 3, karakter langsung untuk 1-2
+                                let rle = "";
+                                let i = 0;
+                                while (i < raw.length) {
+                                    let ch = raw.charAt(i);
+                                    let count = 1;
+                                    while (i + count < raw.length && raw.charAt(i + count) == ch) count++;
+                                    if (count >= 3) rle += "(" + count + ")" + ch;
+                                    else { for (let j = 0; j < count; j++) rle += ch; }
+                                    i += count;
+                                }
+
+                                // Bangunan dalam area: kode singkat
+                                // PB=plasmaBore LPB=largePlasmaBore CB=coreBastion TC=turbineCondenser
+                                // SF=siliconArcFurnace BN=beamNode CC=cliffCrusher EL=electrolyzer
+                                // OC=oxidationChamber SC=surgeCrucible D=duct DB=ductBridge
+                                // Lainnya=?+nama
+                                let bldgList = [];
+                                let bldgMap = {};
+                                bldgMap[Blocks.plasmaBore] = "PB";
+                                bldgMap[Blocks.largePlasmaBore] = "LPB";
+                                bldgMap[Blocks.coreBastion] = "CB";
+                                bldgMap[Blocks.turbineCondenser] = "TC";
+                                bldgMap[Blocks.siliconArcFurnace] = "SF";
+                                bldgMap[Blocks.beamNode] = "BN";
+                                bldgMap[Blocks.cliffCrusher] = "CC";
+                                bldgMap[Blocks.electrolyzer] = "EL";
+                                bldgMap[Blocks.oxidationChamber] = "OC";
+                                bldgMap[Blocks.surgeCrucible] = "SC";
+                                bldgMap[Blocks.duct] = "D";
+                                bldgMap[Blocks.ductBridge] = "DB";
+                                bldgMap[Blocks.beamTower] = "BT";
+
+                                Groups.build.each(function (b) {
+                                    let bx = Math.round(b.x / 8);
+                                    let by = Math.round(b.y / 8);
+                                    if (bx >= x0 && bx <= x1 && by >= y0 && by <= y1) {
+                                        let code = bldgMap[b.block];
+                                        if (code == null) code = "?" + b.block.name;
+                                        let tm = (b.team == Vars.player.team()) ? 1 : 0;
+                                        // Format: "kode,x,y,tim" (koordinat relatif ke x0,y0)
+                                        bldgList.push(code + "," + (bx - x0) + "," + (by - y0) + "," + tm);
+                                    }
+                                });
+
+                                let json = "{\"tipe\":\"area_scan\""
+                                    + ",\"cx\":" + cx + ",\"cy\":" + cy + ",\"r\":" + scanRadius
+                                    + ",\"x0\":" + x0 + ",\"y0\":" + y0
+                                    + ",\"sw\":" + sw + ",\"sh\":" + sh
+                                    + ",\"rle\":\"" + rle + "\""
+                                    + ",\"b\":\"" + bldgList.join(";") + "\""
+                                    + "}";
+                                out.println(json);
+                                Log.info("[AI-Radar] Area scan selesai: " + sw + "x" + sh + " tiles, " + bldgList.length + " bangunan.");
+                            }
                         }
                         // Menerima perintah Highlight Titik Awal/Akhir
                         else if (teks.startsWith("HL|")) {
@@ -137,10 +228,22 @@ function connectToPC() {
                             let points = rawData.split(";");
                             for (let i = 0; i < points.length; i++) {
                                 let c = points[i].split(",");
-                                if (c.length == 2) {
+                                if (c.length >= 2) {
                                     buildQueue.push({ x: parseInt(c[0]), y: parseInt(c[1]), type: "BEAM", rot: 0 });
                                 }
                             }
+                        }
+                        // Menerima antrean hapus bangunan (Undo)
+                        else if (teks.startsWith("BREAK_PATH|")) {
+                            let rawData = teks.substring(11);
+                            let points = rawData.split(";");
+                            for (let i = 0; i < points.length; i++) {
+                                let c = points[i].split(",");
+                                if (c.length >= 2) {
+                                    breakQueue.push({ x: parseInt(c[0]), y: parseInt(c[1]) });
+                                }
+                            }
+                            Log.info("[AI-Radar] Perintah hapus (Undo) diterima: " + breakQueue.length + " titik.");
                         }
                     } catch (e) {
                         Log.info("[AI-Radar] Error saat membaca pesan dari PC: " + e);
@@ -300,6 +403,19 @@ if (buildQueue.length > 0) {
         // Update progress preview highlight
         if (pathIsBuilding) {
             pathBuildProgress++;
+        }
+    }
+}
+
+// MENGHAPUS BANGUNAN (UNDO)
+if (breakQueue.length > 0) {
+    let unit = Vars.player.unit();
+    if (unit != null && unit.canBuild()) {
+        let target = breakQueue.shift();
+        let tile = Vars.world.tile(target.x, target.y);
+
+        if (tile != null && tile.build != null && tile.build.team == Vars.player.team()) {
+            tile.setNet(Blocks.air, Vars.player.team(), 0);
         }
     }
 }
