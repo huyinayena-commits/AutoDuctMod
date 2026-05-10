@@ -18,6 +18,7 @@ from map_env import MapEnvironment, UKURAN_BANGUNAN, WARNA_BANGUNAN, BEAM_RANGE
 from socket_worker import SocketWorker
 from logistics_optimizer import LogisticsOptimizer
 from beam_planner import BeamPlanner
+from ai_planner import AIPlanner
 
 # (Global variables dan fungsi algorithm lama telah dipindah ke modul terpisah:
 #  map_env.py, logistics_optimizer.py, beam_planner.py)
@@ -276,6 +277,7 @@ class DashboardOtak(QMainWindow):
         self.area_scan_text = None      # Format teks AI-friendly terakhir
         self.build_history = []         # Riwayat path yang sudah dibangun di game
         self.redo_build_history = []    # Riwayat path yang di-undo dari game
+        self._ai_pending_result = None  # Buffer thread-safe untuk hasil AI Phi-3
 
         self.titik_klik = []
         self.rute_terakhir = []
@@ -575,6 +577,95 @@ class DashboardOtak(QMainWindow):
             self.peta_widget.render_peta()
             self.kalkulasi_saja()
 
+    def minta_analisis_ai(self):
+        """Meminta Phi-3 di Termux untuk menganalisis dan memberikan pairing logistik."""
+        # Cek apakah peta sudah pernah di-scan (bukan flag sementara)
+        if not self.map_env.is_ready():
+            QMessageBox.warning(self, "Gagal", "Peta belum disinkronisasi. Klik 'Sinkronisasi' terlebih dahulu.")
+            return
+        
+        # Cek apakah ada bangunan yang terdeteksi
+        gd = self.map_env.game_data
+        has_sources = any(gd.get(t, {}).get("jumlah", 0) > 0 for t in ["plasma_bore", "large_plasma_bore"])
+        has_sinks = any(gd.get(t, {}).get("jumlah", 0) > 0 for t in ["core_bastion", "silicon_furnace", "electrolyzer", "oxidation_chamber", "surge_crucible"])
+        if not has_sources or not has_sinks:
+            QMessageBox.warning(self, "Gagal", "Tidak ada pasangan sumber-tujuan yang terdeteksi.\nPastikan ada minimal 1 Plasma Bore dan 1 Core/Pabrik di peta.")
+            return
+            
+        self.lbl_astar_log.setText("🧠 Sedang bertanya ke AI Phi-3 di HP Anda...")
+        self.lbl_astar_log.setStyleSheet("color: #FF00FF; font-weight: bold;")
+        QApplication.processEvents()
+        
+        planner = AIPlanner(self.map_env)
+        self._ai_pending_result = None  # Buffer untuk thread-safe
+        import threading
+        
+        def _task():
+            hasil = planner.request_plan()
+            self._ai_pending_result = hasil
+            
+        threading.Thread(target=_task, daemon=True).start()
+
+    def _check_ai_result(self):
+        """Dipanggil oleh update_gui_loop untuk memproses hasil AI di main thread (thread-safe)."""
+        if self._ai_pending_result is None:
+            return
+        hasil = self._ai_pending_result
+        self._ai_pending_result = None  # Konsumsi hasil, reset buffer
+        
+        if "error" in hasil:
+            error_msg = hasil["error"]
+            raw_hint = hasil.get("raw", "")
+            self.lbl_astar_log.setText(f"❌ AI Error: {error_msg}")
+            self.lbl_astar_log.setStyleSheet("color: #FF4444; font-weight: bold;")
+            if raw_hint:
+                print(f"[AI-Debug] Raw response:\n{raw_hint}")
+            return
+            
+        pairs = hasil.get("pairs", [])
+        reasoning = hasil.get("reasoning", "Tidak ada alasan yang diberikan.")
+        
+        if not pairs:
+            self.lbl_astar_log.setText("🤔 AI tidak menemukan rute yang perlu dibangun.")
+            self.lbl_astar_log.setStyleSheet("color: #AAAAAA;")
+            return
+        
+        # Validasi koordinat: pastikan ada di dalam batas peta
+        w, h = self.map_env.width, self.map_env.height
+        valid_pairs = []
+        for p in pairs:
+            try:
+                sx, sy = int(p["source"][0]), int(p["source"][1])
+                tx, ty = int(p["target"][0]), int(p["target"][1])
+                if 0 <= sx < w and 0 <= sy < h and 0 <= tx < w and 0 <= ty < h:
+                    valid_pairs.append(p)
+                else:
+                    print(f"[AI-Debug] Koordinat di luar peta, dibuang: {p}")
+            except (KeyError, IndexError, TypeError) as e:
+                print(f"[AI-Debug] Format pair tidak valid, dibuang: {p} ({e})")
+        
+        if not valid_pairs:
+            self.lbl_astar_log.setText("❌ Semua koordinat dari AI tidak valid (di luar peta).")
+            self.lbl_astar_log.setStyleSheet("color: #FF4444; font-weight: bold;")
+            return
+            
+        # Simpan ke titik_klik
+        self.simpan_state_history()
+        self.titik_klik = []
+        for p in valid_pairs:
+            src = (int(p["source"][0]), int(p["source"][1]))
+            tgt = (int(p["target"][0]), int(p["target"][1]))
+            self.titik_klik.extend([src, tgt])
+                
+        self.update_waypoint_ui()
+        self.peta_widget.render_peta()
+        
+        self.lbl_astar_log.setText(f"💡 AI ({len(valid_pairs)} pair): {reasoning}")
+        self.lbl_astar_log.setStyleSheet("color: #00FF00; font-weight: bold;")
+        
+        # Langsung kalkulasi rute A*
+        self.kalkulasi_saja()
+
     def buat_antarmuka(self):
         main_widget = QWidget()
         self.setCentralWidget(main_widget)
@@ -732,6 +823,11 @@ class DashboardOtak(QMainWindow):
         btn_auto.setStyleSheet("background-color: #8800AA; color: white; padding: 8px; border-radius: 5px; font-weight: bold;")
         btn_auto.clicked.connect(self.auto_suggest_rute)
         l_adv.addWidget(btn_auto)
+        
+        btn_ai = QPushButton("🤖 Minta Analisis AI Phi-3")
+        btn_ai.setStyleSheet("background-color: #FF00FF; color: white; padding: 8px; border-radius: 5px; font-weight: bold;")
+        btn_ai.clicked.connect(self.minta_analisis_ai)
+        l_adv.addWidget(btn_ai)
         
         sidebar_layout.addWidget(f_adv)
 
@@ -1196,6 +1292,9 @@ class DashboardOtak(QMainWindow):
                 self.lbl_astar_log.setStyleSheet("color: #FFAA00; font-weight: bold;")
                 self.btn_bangun.setEnabled(False)
             self.peta_widget.render_peta()
+
+        # Cek apakah ada hasil AI dari background thread yang perlu diproses
+        self._check_ai_result()
 
         self.refresh_list_data()
 

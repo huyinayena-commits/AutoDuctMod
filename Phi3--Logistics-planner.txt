@@ -1,0 +1,68 @@
+# 📋 Rencana Implementasi: AI High-Level Logistics Planner (Phi-3)
+
+## 1. Pendahuluan & Tujuan
+Dokumen ini menguraikan peta jalan (roadmap) untuk mengintegrasikan model Large Language Model (LLM) lokal yang ringan, **Phi-3**, ke dalam alat eksternal Mindustry (`Otak.py`). Tujuan utamanya adalah memberikan "Kecerdasan Logika dan Strategi" pada sistem perutean otomasi *duct*, sehingga sistem tidak hanya mencari jalan tercepat, tetapi juga mengambil keputusan cerdas mengenai rantai pasokan (supply chain).
+
+## 2. Arsitektur Sistem (Neuro-Symbolic)
+Sistem ini menggunakan pendekatan **Neuro-Symbolic**, membagi beban kerja berdasarkan keahlian masing-masing komponen:
+
+*   **Symbolic (Python / A* Algorithm):** Menangani data absolut. Mengekstrak koordinat, memproses jarak absolut, dan melakukan kalkulasi rute (pathfinding) spasial untuk menghindari tembok/bangunan. Menangani logika persimpangan (Router/Bridge).
+*   **Neural (Phi-3 / LLM):** Menangani logika abstrak dan pengambilan keputusan strategis. Menganalisis siapa butuh apa, mengatur skala prioritas, dan memutuskan *pairing* sumber-ke-tujuan berdasarkan laporan dari sisi *Symbolic*.
+
+## 3. Cakupan Tugas AI (Cognitive Tasks)
+AI secara eksklusif akan diberikan wewenang untuk mengambil keputusan pada aspek berikut:
+1.  **Analisis Kebutuhan Resource:** Membaca status inventaris pabrik.
+2.  **Identifikasi Sumber dan Tujuan:** Memetakan tambang yang tersedia dengan pabrik yang lapar.
+3.  **Penentuan Titik Awal dan Akhir (Pairing):** Output utama berupa instruksi pasangan koordinat.
+4.  **Pengaturan Prioritas Distribusi:** Menentukan suplai mana yang lebih kritis (misal: Pertahanan > Produksi Material).
+5.  **Manajemen Beban Pasokan:** Mencegah satu sumber dibebani oleh terlalu banyak pabrik tujuan.
+6.  **Pengecekan Syarat Daya (Power Dependency):** Membatalkan suplai jika pabrik tujuan belum teraliri listrik.
+7.  **Multi-Item Prevention:** Memastikan sumber berbeda tipe tidak tergabung dalam satu rute tanpa sorter.
+8.  **Pemberian Strategi Rute (High-Level):** Saran instruksi rute (contoh: "Prioritaskan jalur terpendek" atau "Gunakan jalur melingkar").
+9.  **Evaluasi Laporan Kepadatan Ruang:** Menerima metrik kepadatan dari Python untuk menghindari rute ke area padat.
+10. **Analisis Ancaman Zona Musuh (Threat Routing):** Menolak pairing yang melewati zona tembak musuh.
+11. **Buffer & Storage Management:** Keputusan routing ke/dari Vault/Container.
+12. **Audit & Deconstruction Logic:** Menyuruh pembongkaran *duct* yang sudah tidak memiliki pasokan/tujuan valid.
+13. **Dynamic Re-Calibration:** Meninjau ulang semua pairing secara berkala jika terjadi perubahan peta drastis.
+
+## 4. Alur Kerja Pipeline (Workflow)
+
+```mermaid
+sequenceDiagram
+    participant Game as Mindustry Mod
+    participant Py as Otak.py (Backend)
+    participant AI as Phi-3 (Llama.cpp/Ollama)
+    
+    Game->>Py: Data Peta & Bangunan (JSON Mentah)
+    Note over Py: Tahap 1: Ekstraksi & Filter
+    Py->>Py: Hitung Kepadatan, Status Daya, & Jarak Relatif
+    Py->>AI: Prompt Terstruktur (Data Game)
+    Note over AI: Tahap 2: Penalaran & Strategi (Inference)
+    AI-->>Py: Keputusan Pairing (Format JSON)
+    Note over Py: Tahap 3: Validasi AI Output
+    Py->>Py: Kalkulasi A* Pathfinding berdasar Pairing
+    Py->>Game: BUILD_PATH (Perintah Bangun Duct)
+```
+
+## 5. Tahapan Pengerjaan (Milestones)
+
+### Fase 1: Persiapan Environment AI (Target: 1 Hari)
+*   **Tugas 1.1:** Setup infrastruktur LLM Lokal di backend Python (Integrasi `llama-cpp-python` atau menggunakan API `Ollama`).
+*   **Tugas 1.2:** Pengujian performa inference dasar Phi-3 (memastikan VRAM/RAM mencukupi dan respon di bawah 5 detik).
+
+### Fase 2: Pembangunan Context Parser (Target: 2 Hari)
+*   **Tugas 2.1:** Modifikasi `map_env.py` untuk menghasilkan rangkuman "Pemandangan Strategis" dalam format JSON string (Meringkas status bangunan, bahan baku, jarak, dll).
+*   **Tugas 2.2:** Menambahkan metrik kalkulasi kepadatan ruang (*Space Density*) di sekitar Core/Pabrik.
+
+### Fase 3: Prompt Engineering & Validasi (Target: 3 Hari)
+*   **Tugas 3.1:** Menyusun *System Prompt* yang ketat agar Phi-3 hanya bertindak sebagai perencana logistik dan mengunci outputnya ke dalam format JSON yang bisa di- *parse* oleh mesin (seperti *Structured Output/Grammar restriction*).
+*   **Tugas 3.2:** Pengujian skenario logika AI (Uji coba memberikan situasi resource kritis dan melihat apakah AI memprioritaskan dengan benar).
+*   **Tugas 3.3:** Membuat penangkap *error/hallucination* di Python. Jika AI menghasilkan koordinat palsu, kembalikan prompt agar AI memperbaiki dirinya sendiri.
+
+### Fase 4: Eksekusi & Integrasi UI (Target: 2 Hari)
+*   **Tugas 4.1:** Menyambungkan hasil *pairing* dari JSON Phi-3 langsung ke `LogisticsOptimizer` (Algoritma A*).
+*   **Tugas 4.2:** Memperbarui antarmuka pengguna (`otak.py`) dengan tombol baru: **"🤖 Minta Analisis AI Phi-3"**.
+*   **Tugas 4.3:** Menambahkan panel log untuk menampilkan "Apa yang dipikirkan AI" (Reasoning Log) kepada pengguna.
+
+---
+**Status Dokumen:** `DRAFT` | **Prioritas Berikutnya:** Memulai Fase 1 (Persiapan Environment AI).
