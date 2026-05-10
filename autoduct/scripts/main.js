@@ -406,12 +406,17 @@ if (buildQueue.length > 0) {
     let unit = Vars.player.unit();
     if (unit != null && unit.canBuild()) {
         let target = buildQueue.shift();
+        if (target == null || target.x == null || target.y == null) {
+            continue;
+        }
         let tile = Vars.world.tile(target.x, target.y);
 
         if (tile != null && tile.build == null) {
             let blockToBuild;
             if (target.type == "BEAM") blockToBuild = Blocks.beamNode;
             else if (target.type == "B") blockToBuild = Blocks.ductBridge;
+            else if (target.type == "R") blockToBuild = Blocks.duct;  // Router/Junction = duct
+            else if (target.type == "T") blockToBuild = Blocks.duct;  // Terminal = duct
             else blockToBuild = Blocks.duct;
             tile.setNet(blockToBuild, Vars.player.team(), target.rot);
         }

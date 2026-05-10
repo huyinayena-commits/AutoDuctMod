@@ -6,8 +6,8 @@ import numpy as np
 
 COST_EMPTY = 1
 COST_SOLID = 20
-TURN_PENALTY = 15
-MAX_BRIDGE_LEN = 3
+TURN_PENALTY = 40  # Tinggi = lebih suka jalur lurus, kurang belok
+MAX_BRIDGE_LEN = 5  # Perpanjang max bridge untuk area terbuka
 BEAM_RANGE = 10
 
 # === KAMUS DATA BANGUNAN MINDUSTRY ===

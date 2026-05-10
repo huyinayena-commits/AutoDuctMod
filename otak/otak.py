@@ -21,6 +21,7 @@ from logistics_optimizer import LogisticsOptimizer
 from beam_planner import BeamPlanner
 from ai_planner import AIPlanner
 from auto_assign import AutoAssign, AutoAssignPreprocessor
+from steiner_tree import SteinerTreeKMB
 
 # (Global variables dan fungsi algorithm lama telah dipindah ke modul terpisah:
 #  map_env.py, logistics_optimizer.py, beam_planner.py)
@@ -1636,12 +1637,28 @@ class DashboardOtak(QMainWindow):
         for i in range(0, len(self.titik_klik) - 1, 2):
             pairs.append((self.titik_klik[i], self.titik_klik[i + 1]))
 
+        # === STEP 2.5: GLOBAL TOPOLOGY PLANNING (Steiner Tree KMB) ===
+        all_terminals = []
+        for start, goal in pairs:
+            all_terminals.append(start)
+            all_terminals.append(goal)
+
+        steiner_result = None
+        if len(all_terminals) >= 3:
+            print(f"[Steiner] Computing topology for {len(all_terminals)} terminals...")
+            steiner_tree = SteinerTreeKMB(self.map_env.grid)
+            steiner_result = steiner_tree.compute(all_terminals)
+            print(f"[Steiner] Topology: {len(steiner_result['steiner_points'])} Steiner points, {len(steiner_result['edges'])} edges")
+
+            # Store for visualization
+            self.steiner_topology = steiner_result
+
         print(f"[Debug-AStar] Jumlah pairs: {len(pairs)}")
         for i, (a, b) in enumerate(pairs[:3]):
             print(f"[Debug-AStar] Pair {i+1}: {a} -> {b}")
         print(f"[Debug-AStar] Map grid: {self.map_env.width}x{self.map_env.height}")
 
-        self.optimizer_worker = LogisticsOptimizer(self.map_env, pairs)
+        self.optimizer_worker = LogisticsOptimizer(self.map_env, pairs, steiner_topology=steiner_result)
         self.optimizer_worker.initial_solution.connect(self._on_initial_solution)
         self.optimizer_worker.improved_solution.connect(self._on_improved_solution)
         self.optimizer_worker.optimization_done.connect(self._on_optimization_done)

@@ -6,6 +6,7 @@ Phase 2: Rip-up & Reroute iteratif dengan History Penalty
 import copy
 import heapq
 import numpy as np
+from collections import defaultdict
 
 from PyQt5.QtCore import QThread, pyqtSignal
 
@@ -24,10 +25,11 @@ class LogisticsOptimizer(QThread):
     optimization_done = pyqtSignal(list)              # instruksi[] final
     progress_update = pyqtSignal(str)                 # pesan status
 
-    def __init__(self, map_env, pairs, parent=None):
+    def __init__(self, map_env, pairs, steiner_topology=None, parent=None):
         super().__init__(parent)
         self.map_env = map_env
         self.pairs = pairs  # list of ((sx,sy), (gx,gy))
+        self.steiner_topology = steiner_topology
         self.should_stop = False
         self.max_iterations = 15
         self.stagnation_limit = 4
@@ -37,6 +39,13 @@ class LogisticsOptimizer(QThread):
             self.progress_update.emit("Peta/Pasangan kosong!")
             self.optimization_done.emit([])
             return
+
+        # === STEINER TOPOLOGY (The Architect) ===
+        if self.steiner_topology:
+            st = self.steiner_topology
+            print(f"[Steiner-Worker] Received topology: {len(st.get('steiner_points', []))} Steiner points, {len(st.get('edges', []))} edges")
+        else:
+            print("[Steiner-Worker] No topology received, using direct routing")
 
         # === PHASE 1: Baseline dengan tcod Dijkstra ===
         self.progress_update.emit("Phase 1: Menghitung solusi awal (tcod)...")
@@ -187,7 +196,7 @@ class LogisticsOptimizer(QThread):
         }
 
     def _compute_baseline_manual(self):
-        """A* manual: start→goal langsung tanpa edge detection."""
+        """A* manual dengan segment-based routing menggunakan Steiner topology."""
         grid = self.map_env.grid
         w, h = grid.shape
         all_instructions = []
@@ -195,27 +204,32 @@ class LogisticsOptimizer(QThread):
         total_score = 0.0
         occupied_grid = grid.copy()
 
+        # Build backbone from Steiner topology
+        backbone = set()
+        if self.steiner_topology and self.steiner_topology.get('edges'):
+            for e in self.steiner_topology['edges']:
+                p1, p2 = e
+                backbone.add(p1)
+                backbone.add(p2)
+            print(f"[Segment-AStar] Backbone nodes: {len(backbone)}")
+
+        # History penalty grid untuk Phase 1
+        history_cost = np.zeros((w, h), dtype=np.float64)
+
         for pair_idx, (start, goal) in enumerate(self.pairs):
             if self.should_stop:
                 return None
 
-            goal_center = goal
-            start_edges = {start: (0, 0)}
-            goal_edges = {goal_center: (0, 0)}
+            print(f"[Debug-AStar] Pair {pair_idx+1}: start={start}, goal={goal}")
 
-            print(f"[Debug-AStar] Pair {pair_idx+1}: start={start}, goal={goal_center}")
+            # Find path through segments dengan history penalty
+            path = self._find_segment_path_with_history(start, goal, backbone, occupied_grid, history_cost)
 
-            # Create clean grid: only walls (terrain), ignore buildings
-            clean_grid = self._create_weighted_grid(grid)
-
-            path = self._astar_manual(clean_grid, start_edges, goal_edges)
             if not path:
                 print(f"[Debug-AStar] Pair {pair_idx+1}: TIDAK ADA RUTE!")
                 continue
             else:
-                goal_keys = list(goal_edges.keys())
-                reached_goal = any(p in goal_keys for p in [path[0], path[-1]])
-                print(f"[Debug-AStar] Pair {pair_idx+1}: path dari {path[0]} ke {path[-1]}, panjang={len(path)}, reached_goal={reached_goal}")
+                print(f"[Debug-AStar] Pair {pair_idx+1}: path dari {path[0]} ke {path[-1]}, panjang={len(path)}")
 
             instructions = self._post_process(grid, path)
             cost = float(len(path))
@@ -223,11 +237,22 @@ class LogisticsOptimizer(QThread):
 
             all_instructions.extend(instructions)
             all_paths.append({
-                'goal_center': goal_center,
+                'goal_center': goal,
                 'coords': set(path),
                 'cost': cost,
                 'pair_idx': pair_idx
             })
+
+            # Update history penalty (semakin banyak route, semakin besar penalti)
+            penalti_radius = 2
+            for px, py in path:
+                for dx in range(-penalti_radius, penalti_radius + 1):
+                    for dy in range(-penalti_radius, penalti_radius + 1):
+                        nx, ny = px + dx, py + dy
+                        if 0 <= nx < w and 0 <= ny < h:
+                            dist = abs(dx) + abs(dy)
+                            if dist <= penalti_radius:
+                                history_cost[nx, ny] += (penalti_radius - dist + 1) * 2
 
             for px, py in path:
                 if 0 <= px < w and 0 <= py < h:
@@ -398,6 +423,263 @@ class LogisticsOptimizer(QThread):
         return weighted
 
     # ============================================================
+    # SEGMENT-BASED ROUTING (The Architect's Plan)
+    # ============================================================
+    def _find_segment_path_with_history(self, start, goal, backbone, occupied_grid, history_cost):
+        """Segment path dengan history penalty dari route sebelumnya."""
+        if not backbone:
+            return self._find_direct_path_with_history(start, goal, history_cost)
+
+        grid = self.map_env.grid
+        clean_grid = self._create_weighted_grid(grid)
+        backbone_list = list(backbone)
+
+        def dist(a, b):
+            return abs(a[0] - b[0]) + abs(a[1] - b[1])
+
+        start_nn = min(backbone_list, key=lambda n: dist(start, n))
+        goal_nn = min(backbone_list, key=lambda n: dist(goal, n))
+
+        print(f"[Segment-AStar] start={start} → nearest backbone={start_nn}, goal={goal} → nearest={goal_nn}")
+
+        full_path = []
+
+        # Segment 1: start → start_nn (dengan history penalty)
+        if start != start_nn:
+            start_edges = {start: (0, 0)}
+            goal_edges = {start_nn: (0, 0)}
+            seg1 = self._astar_with_history(clean_grid, start_edges, goal_edges, history_cost)
+            if not seg1:
+                return self._find_direct_path_with_history(start, goal, history_cost)
+            full_path.extend(seg1[:-1])
+
+        # Segment 2: along backbone
+        if start_nn != goal_nn:
+            backbone_path = self._find_backbone_path(start_nn, goal_nn)
+            if backbone_path:
+                for i, node in enumerate(backbone_path[:-1]):
+                    next_node = backbone_path[i + 1]
+                    edges = {node: (0, 0)}
+                    seg = self._astar_with_history(clean_grid, edges, {next_node: (0, 0)}, history_cost)
+                    if seg:
+                        full_path.extend(seg[:-1])
+                    else:
+                        full_path.append(node)
+
+        # Segment 3: goal_nn → goal
+        if goal_nn != goal:
+            goal_edges = {goal_nn: (0, 0)}
+            goal_pos_edges = {goal: (0, 0)}
+            seg3 = self._astar_with_history(clean_grid, goal_edges, goal_pos_edges, history_cost)
+            if seg3:
+                full_path.extend(seg3)
+            else:
+                full_path.append(goal)
+
+        return full_path if full_path else None
+
+    def _astar_with_history(self, grid, start_dict, goal_dict, history_cost):
+        """A* dengan history penalty dari route sebelumnya."""
+        if grid is None or not start_dict or not goal_dict:
+            return []
+
+        w, h = grid.shape
+        neighbors = [(0, 1), (0, -1), (1, 0), (-1, 0)]
+
+        close_set = set()
+        came_from = {}
+        gscore = {}
+        oheap = []
+
+        for s in start_dict:
+            state = (s[0], s[1], 0, 0, 0)
+            gscore[state] = 0
+            min_h = min(abs(s[0] - g[0]) + abs(s[1] - g[1]) for g in goal_dict)
+            heapq.heappush(oheap, (min_h, state))
+
+        while oheap:
+            if self.should_stop:
+                return []
+
+            _, current_state = heapq.heappop(oheap)
+            cx, cy, cdx, cdy, bridge_len = current_state
+            current_pos = (cx, cy)
+
+            if current_pos in goal_dict:
+                data = []
+                state = current_state
+                while state in came_from:
+                    data.append((state[0], state[1]))
+                    state = came_from[state]
+                data.append((state[0], state[1]))
+                return data[::-1]
+
+            close_set.add(current_state)
+
+            for ndx, ndy in neighbors:
+                nx, ny = cx + ndx, cy + ndy
+                if not (0 <= nx < w and 0 <= ny < h):
+                    continue
+
+                cell_cost = grid[nx, ny]
+                if cell_cost >= 999:
+                    continue
+
+                is_solid = (cell_cost >= 20)
+
+                if bridge_len > 0 and (ndx, ndy) != (cdx, cdy):
+                    continue
+                next_bridge = bridge_len + 1 if is_solid else 0
+                if next_bridge > MAX_BRIDGE_LEN:
+                    continue
+
+                step_cost = cell_cost
+
+                # HISTORY PENALTY dari route sebelumnya
+                hist_pen = 0.0
+                if history_cost is not None and 0 <= nx < w and 0 <= ny < h:
+                    hist_pen = float(history_cost[nx, ny]) * 3.0
+
+                turn_pen = TURN_PENALTY if (cdx, cdy) != (0, 0) and (ndx, ndy) != (cdx, cdy) else 0
+
+                tentative = gscore[current_state] + step_cost + turn_pen + hist_pen
+                neighbor_state = (nx, ny, ndx, ndy, next_bridge)
+
+                if neighbor_state in close_set and tentative >= gscore.get(neighbor_state, float('inf')):
+                    continue
+
+                if tentative < gscore.get(neighbor_state, float('inf')):
+                    came_from[neighbor_state] = current_state
+                    gscore[neighbor_state] = tentative
+                    min_h = min(abs(nx - g[0]) + abs(ny - g[1]) for g in goal_dict)
+                    heapq.heappush(oheap, (tentative + min_h, neighbor_state))
+
+        return []
+
+    def _find_direct_path_with_history(self, start, goal, history_cost):
+        """Direct path dengan history penalty."""
+        grid = self.map_env.grid
+        clean_grid = self._create_weighted_grid(grid)
+        start_edges = {start: (0, 0)}
+        goal_edges = {goal: (0, 0)}
+        return self._astar_with_history(clean_grid, start_edges, goal_edges, history_cost)
+
+    def _find_segment_path(self, start, goal, backbone, occupied_grid):
+        """
+        Find path using segments instead of direct start→goal.
+        1. Start → nearest backbone node
+        2. Along backbone edges
+        3. Last backbone node → goal
+        """
+        if not backbone:
+            return self._find_direct_path(start, goal)
+
+        grid = self.map_env.grid
+        clean_grid = self._create_weighted_grid(grid)
+
+        backbone_list = list(backbone)
+
+        # Find nearest backbone nodes
+        def dist(a, b):
+            return abs(a[0] - b[0]) + abs(a[1] - b[1])
+
+        start_nn = min(backbone_list, key=lambda n: dist(start, n))
+        goal_nn = min(backbone_list, key=lambda n: dist(goal, n))
+
+        print(f"[Segment-AStar] start={start} → nearest backbone={start_nn}, goal={goal} → nearest={goal_nn}")
+
+        full_path = []
+
+        # Segment 1: start → start_nn
+        if start != start_nn:
+            start_edges = {start: (0, 0)}
+            goal_edges = {start_nn: (0, 0)}
+            seg1 = self._astar_manual(clean_grid, start_edges, goal_edges)
+            if not seg1:
+                return self._find_direct_path(start, goal)
+            full_path.extend(seg1[:-1])
+
+        # Segment 2: along backbone (MST edges) - BFS through backbone
+        if start_nn != goal_nn:
+            backbone_path = self._find_backbone_path(start_nn, goal_nn)
+            if not backbone_path:
+                # Fallback: direct through backbone
+                for node in backbone_list:
+                    edges = {node: (0, 0)}
+                    if node != full_path[-1] if full_path else True:
+                        seg = self._astar_manual(clean_grid, edges, {goal_nn: (0, 0)})
+                        if seg:
+                            full_path.extend(seg[:-1])
+            else:
+                for i, node in enumerate(backbone_path[:-1]):
+                    next_node = backbone_path[i + 1]
+                    edges = {node: (0, 0)}
+                    seg = self._astar_manual(clean_grid, edges, {next_node: (0, 0)})
+                    if seg:
+                        full_path.extend(seg[:-1])
+                    else:
+                        full_path.append(node)
+
+        # Segment 3: goal_nn → goal
+        if goal_nn != goal:
+            goal_edges = {goal_nn: (0, 0)}
+            goal_pos_edges = {goal: (0, 0)}
+            seg3 = self._astar_manual(clean_grid, goal_edges, goal_pos_edges)
+            if seg3:
+                full_path.extend(seg3)
+            else:
+                full_path.append(goal)
+
+        # Apply smoothing untuk hilangkan zig-zag
+        if full_path and len(full_path) > 3:
+            grid = self.map_env.grid
+            full_path = self._smooth_path(full_path, grid)
+
+        return full_path if full_path else None
+
+    def _find_backbone_path(self, start_node, goal_node):
+        """BFS through backbone edges to find path."""
+        if not self.steiner_topology:
+            return None
+
+        edges = self.steiner_topology.get('edges', [])
+        if not edges:
+            return None
+
+        adj = defaultdict(list)
+        for p1, p2 in edges:
+            adj[p1].append(p2)
+            adj[p2].append(p1)
+
+        if start_node not in adj:
+            return [start_node, goal_node]
+
+        visited = {start_node}
+        queue = [[start_node]]
+
+        while queue:
+            path = queue.pop(0)
+            current = path[-1]
+
+            if current == goal_node:
+                return path
+
+            for neighbor in adj[current]:
+                if neighbor not in visited:
+                    visited.add(neighbor)
+                    queue.append(path + [neighbor])
+
+        return [start_node, goal_node]
+
+    def _find_direct_path(self, start, goal):
+        """Fallback: direct path without backbone."""
+        grid = self.map_env.grid
+        clean_grid = self._create_weighted_grid(grid)
+        start_edges = {start: (0, 0)}
+        goal_edges = {goal: (0, 0)}
+        return self._astar_manual(clean_grid, start_edges, goal_edges)
+
+    # ============================================================
     # A* MANUAL (dengan state: direction, bridge length)
     # ============================================================
     def _astar_manual(self, grid, start_dict, goal_dict):
@@ -496,9 +778,22 @@ class LogisticsOptimizer(QThread):
     # POST-PROCESSING: Path → Instruksi Build
     # ============================================================
     def _post_process(self, grid, path):
-        """Konversi list koordinat ke instruksi build: 'x,y,D/B,rot'."""
+        """Konversi list koordinat ke instruksi build dengan konektivitas-aware."""
         if not path:
             return []
+
+        # Build connectivity graph untuk degree calculation
+        path_set = set(path)
+        degree = {}
+        for node in path:
+            neighbors = 0
+            for dx, dy in [(0, 1), (0, -1), (1, 0), (-1, 0)]:
+                neighbor = (node[0] + dx, node[1] + dy)
+                if neighbor in path_set:
+                    neighbors += 1
+            degree[node] = neighbors
+
+        print(f"[PostProcess] Total nodes: {len(path)}, Degrees: min={min(degree.values())}, max={max(degree.values())}")
 
         instruksi = []
         w, h = grid.shape
@@ -541,10 +836,105 @@ class LogisticsOptimizer(QThread):
                 if 0 <= px < w and 0 <= py < h:
                     is_prev_solid = (grid[px, py] == 1)
 
-            tipe = 'B' if (is_next_solid or is_prev_solid) else 'D'
+            # === DEGREE-BASED BLOCK TYPE ===
+            node_degree = degree.get(curr, 2)
+
+            # Degree check untuk building type
+            if node_degree >= 3:
+                # Intersection/Junction - gunakan Router
+                tipe = 'R'
+                print(f"[PostProcess] Node {curr} degree={node_degree} -> Router/Junction")
+            elif node_degree == 1:
+                # Terminal/Entry point ke bangunan
+                if is_next_solid or is_prev_solid:
+                    tipe = 'B'  # Bridge langsung ke building
+                else:
+                    tipe = 'T'  # Terminal
+            else:
+                # Degree 2 - Linear path (regular Duct)
+                tipe = 'B' if (is_next_solid or is_prev_solid) else 'D'
+
             instruksi.append(f"{cx},{cy},{tipe},{rot}")
 
         return instruksi
+
+    # ============================================================
+    # PATH SMOOTHING - Hilangkan zig-zag setelah A*
+    # ============================================================
+    def _smooth_path(self, path, grid):
+        """Ramer-Douglas-Peucker simplification untuk hilangkan zig-zag."""
+        if len(path) <= 2:
+            return path
+
+        def perpendicular_distance(point, line_start, line_end):
+            if line_start == line_end:
+                return abs(point[0] - line_start[0]) + abs(point[1] - line_start[1])
+            dx = line_end[0] - line_start[0]
+            dy = line_end[1] - line_start[1]
+            mag = abs(dx) + abs(dy)
+            if mag == 0:
+                return 0
+            u = ((point[0] - line_start[0]) * dx + (point[1] - line_start[1]) * dy) / (mag * mag)
+            if u < 0:
+                return abs(point[0] - line_start[0]) + abs(point[1] - line_start[1])
+            elif u > 1:
+                return abs(point[0] - line_end[0]) + abs(point[1] - line_end[1])
+            else:
+                px = line_start[0] + u * dx
+                py = line_start[1] + u * dy
+                return abs(point[0] - px) + abs(point[1] - py)
+
+        def rdp_algorithm(points, epsilon):
+            if len(points) < 3:
+                return points
+
+            max_dist = 0
+            max_idx = 0
+            for i in range(1, len(points) - 1):
+                dist = perpendicular_distance(points[i], points[0], points[-1])
+                if dist > max_dist:
+                    max_dist = dist
+                    max_idx = i
+
+            if max_dist > epsilon:
+                left = rdp_algorithm(points[:max_idx + 1], epsilon)
+                right = rdp_algorithm(points[max_idx:], epsilon)
+                return left[:-1] + right
+            else:
+                return [points[0], points[-1]]
+
+        # Smooth dengan epsilon=2 (higher = more smoothing)
+        smoothed = rdp_algorithm(path, epsilon=2)
+
+        # Validasi: pastikan semua point bisa dilalui
+        result = [smoothed[0]]
+        for i in range(1, len(smoothed)):
+            # Check if straight line is valid (no wall)
+            p1 = smoothed[i - 1]
+            p2 = smoothed[i]
+            dx = p2[0] - p1[0]
+            dy = p2[1] - p1[1]
+            steps = max(abs(dx), abs(dy))
+            valid = True
+            if steps > 0:
+                for s in range(1, steps + 1):
+                    x = p1[0] + (dx * s // steps)
+                    y = p1[1] + (dy * s // steps)
+                    if not (0 <= x < grid.shape[0] and 0 <= y < grid.shape[1]):
+                        valid = False
+                        break
+                    if grid[x, y] == 1:
+                        valid = False
+                        break
+            if valid:
+                result.append(p2)
+            else:
+                result.extend(path[len(result):])
+
+        if len(result) < len(path):
+            print(f"[Smoothing] Reduced {len(path)} → {len(result)} tiles")
+
+        return result
 
     def stop(self):
         self.should_stop = True
