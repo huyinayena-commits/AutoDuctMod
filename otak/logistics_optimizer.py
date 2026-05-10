@@ -11,6 +11,9 @@ from PyQt5.QtCore import QThread, pyqtSignal
 
 from map_env import COST_EMPTY, COST_SOLID, TURN_PENALTY, MAX_BRIDGE_LEN
 
+COST_NEW_DUCT = 5
+COST_EXISTING = 1
+
 
 class LogisticsOptimizer(QThread):
     """Worker thread: Anytime A* dengan iterative refinement."""
@@ -184,7 +187,7 @@ class LogisticsOptimizer(QThread):
         }
 
     def _compute_baseline_manual(self):
-        """Fallback jika tcod tidak tersedia: gunakan A* manual."""
+        """A* manual: start→goal langsung tanpa edge detection."""
         grid = self.map_env.grid
         w, h = grid.shape
         all_instructions = []
@@ -196,21 +199,23 @@ class LogisticsOptimizer(QThread):
             if self.should_stop:
                 return None
 
-            goal_center = self.map_env.get_goal_building_center(goal[0], goal[1])
-            start_edges = self.map_env.get_edge_tiles(start[0], start[1])
-            goal_edges = self.map_env.get_edge_tiles(goal_center[0], goal_center[1])
+            goal_center = goal
+            start_edges = {start: (0, 0)}
+            goal_edges = {goal_center: (0, 0)}
 
-            for prev_path in all_paths:
-                if prev_path['goal_center'] == goal_center:
-                    for px, py in prev_path['coords']:
-                        goal_edges[(px, py)] = (0, 0)
+            print(f"[Debug-AStar] Pair {pair_idx+1}: start={start}, goal={goal_center}")
 
-            if not start_edges or not goal_edges:
-                continue
+            # Create clean grid: only walls (terrain), ignore buildings
+            clean_grid = self._create_weighted_grid(grid)
 
-            path = self._astar_manual(occupied_grid, start_edges, goal_edges)
+            path = self._astar_manual(clean_grid, start_edges, goal_edges)
             if not path:
+                print(f"[Debug-AStar] Pair {pair_idx+1}: TIDAK ADA RUTE!")
                 continue
+            else:
+                goal_keys = list(goal_edges.keys())
+                reached_goal = any(p in goal_keys for p in [path[0], path[-1]])
+                print(f"[Debug-AStar] Pair {pair_idx+1}: path dari {path[0]} ke {path[-1]}, panjang={len(path)}, reached_goal={reached_goal}")
 
             instructions = self._post_process(grid, path)
             cost = float(len(path))
@@ -230,6 +235,55 @@ class LogisticsOptimizer(QThread):
 
         if not all_instructions:
             return None
+
+        print("\n" + "="*60)
+        print("📊 VISUALISASI RUTE")
+        print("="*60)
+
+        all_coords = []
+        for p in all_paths:
+            all_coords.extend(p['coords'])
+
+        if all_coords:
+            min_x = min(c[0] for c in all_coords)
+            max_x = max(c[0] for c in all_coords)
+            min_y = min(c[1] for c in all_coords)
+            max_y = max(c[1] for c in all_coords)
+
+            pad = 2
+            min_x = max(0, min_x - pad)
+            max_x = min(w - 1, max_x + pad)
+            min_y = max(0, min_y - pad)
+            max_y = min(h - 1, max_y + pad)
+
+            print(f"📐 Area: x({min_x}-{max_x}), y({min_y}-{max_y})")
+            print(f"🗺️  Legend: S=Start, G=Goal, .=Empty, #=Wall, 1-9=Path")
+            print("-"*60)
+
+            for y in range(max_y, min_y - 1, -1):
+                row = ""
+                for x in range(min_x, max_x + 1):
+                    char = "."
+                    if grid[x, y] == 1:
+                        char = "#"
+                    for i, (st, _) in enumerate(self.pairs):
+                        if (st[0], st[1]) == (x, y):
+                            char = f"S{i+1}"
+                            break
+                    if self.pairs and (self.pairs[0][1][0], self.pairs[0][1][1]) == (x, y):
+                        char = " G "
+                    if char == ".":
+                        for i, p in enumerate(all_paths):
+                            if (x, y) in p['coords']:
+                                char = str((i + 1) % 10)
+                                break
+                    row += f" {char:2s}"
+                print(row)
+
+        print("-"*60)
+        print(f"✅ Total pairs: {len(self.pairs)}")
+        print(f"📍 Total path tiles: {sum(len(p['coords']) for p in all_paths)}")
+        print("="*60 + "\n")
 
         return {
             'instructions': all_instructions,
@@ -276,20 +330,14 @@ class LogisticsOptimizer(QThread):
         # Reroute pasangan yang dicabut
         pair = self.pairs[ripped['pair_idx']]
         start, goal = pair
-        goal_center = self.map_env.get_goal_building_center(goal[0], goal[1])
-        start_edges = self.map_env.get_edge_tiles(start[0], start[1])
-        goal_edges = self.map_env.get_edge_tiles(goal_center[0], goal_center[1])
+        goal_center = goal
+        start_edges = {start: (0, 0)}
+        goal_edges = {goal_center: (0, 0)}
 
-        # Tambah merging point dari rute lain ke tujuan sama
-        for p in new_paths:
-            if p['goal_center'] == goal_center:
-                for px, py in p['coords']:
-                    goal_edges[(px, py)] = (0, 0)
+        # Build weighted grid (prefer existing buildings/ducts)
+        clean_grid = self._create_weighted_grid(grid)
 
-        if not start_edges or not goal_edges:
-            return None
-
-        new_path = self._astar_manual_weighted(occupied, start_edges, goal_edges, history_cost)
+        new_path = self._astar_manual_weighted(clean_grid, start_edges, goal_edges, history_cost)
         if not new_path:
             return None
 
@@ -320,6 +368,34 @@ class LogisticsOptimizer(QThread):
             'paths': new_paths,
             'occupied': occupied
         }
+
+    # ============================================================
+    # WEIGHTED COST GRID (Prefer existing infrastructure)
+    # ============================================================
+    def _create_weighted_grid(self, base_grid):
+        """
+        Create weighted cost grid:
+        - grid==0 (empty): COST_NEW_DUCT (new duct)
+        - grid==2 (existing building/duct): COST_EXISTING (prefer existing)
+        - grid==1 (wall): blocked
+        """
+        if base_grid is None:
+            return None
+
+        w, h = base_grid.shape
+        weighted = np.full((w, h), 999, dtype=np.float64)
+
+        for x in range(w):
+            for y in range(h):
+                val = base_grid[x, y]
+                if val == 1:
+                    weighted[x, y] = 999
+                elif val == 2:
+                    weighted[x, y] = COST_EXISTING
+                else:
+                    weighted[x, y] = COST_NEW_DUCT
+
+        return weighted
 
     # ============================================================
     # A* MANUAL (dengan state: direction, bridge length)
@@ -353,8 +429,10 @@ class LogisticsOptimizer(QThread):
 
             _, current_state = heapq.heappop(oheap)
             cx, cy, cdx, cdy, bridge_len = current_state
+            current_pos = (cx, cy)
 
-            if (cx, cy) in goal_dict:
+            if current_pos in goal_dict:
+                print(f"[Debug-AStar] Goal reached at {current_pos}")
                 data = []
                 state = current_state
                 while state in came_from:
@@ -370,7 +448,12 @@ class LogisticsOptimizer(QThread):
                 if not (0 <= nx < w and 0 <= ny < h):
                     continue
 
-                is_solid = (grid[nx, ny] == 1)
+                cell_cost = grid[nx, ny]
+
+                if cell_cost >= 999:
+                    continue
+
+                is_solid = (cell_cost >= 20)
 
                 # Bridge constraint: harus lurus dan max 3 tile
                 if bridge_len > 0 and (ndx, ndy) != (cdx, cdy):
@@ -379,8 +462,8 @@ class LogisticsOptimizer(QThread):
                 if next_bridge > MAX_BRIDGE_LEN:
                     continue
 
-                # Biaya
-                step_cost = COST_SOLID if is_solid else COST_EMPTY
+                # Biaya: gunakan weighted cost dari grid
+                step_cost = cell_cost
                 turn_pen = TURN_PENALTY if (cdx, cdy) != (0, 0) and (ndx, ndy) != (cdx, cdy) else 0
 
                 # Final turn penalty

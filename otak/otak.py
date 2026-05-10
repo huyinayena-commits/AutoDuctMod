@@ -1,6 +1,7 @@
 import sys
 import subprocess
 import math
+import json
 import numpy as np
 
 try:
@@ -19,6 +20,7 @@ from socket_worker import SocketWorker
 from logistics_optimizer import LogisticsOptimizer
 from beam_planner import BeamPlanner
 from ai_planner import AIPlanner
+from auto_assign import AutoAssign, AutoAssignPreprocessor
 
 # (Global variables dan fungsi algorithm lama telah dipindah ke modul terpisah:
 #  map_env.py, logistics_optimizer.py, beam_planner.py)
@@ -168,30 +170,39 @@ class PetaVisualWidget(QWidget):
             s = UKURAN_BANGUNAN.get(cat, 3)
             for loc in gd[cat]["lokasi"]:
                 px, py = loc
+                if cat == "beam_node":
+                    pass
+                elif cat == "turbine_condenser":
+                    px = px
+                    py = py + 1
+                else:
+                    px = px - 1
+                    py = py - 1
+
+                # Apply user offset
+                if cat in self.dashboard.category_offsets:
+                    ox, oy = self.dashboard.category_offsets[cat]
+                    px += ox
+                    py += oy
+
                 x_start = px - (s - 1) // 2
                 x_end = x_start + s
                 y_start = py - (s - 1) // 2
                 y_end = y_start + s
-                
+
                 x_min = max(0, x_start)
                 x_max = min(w, x_end)
                 y_min = max(0, y_start)
                 y_max = min(h, y_end)
-                
-                # Gambar interior
+
                 img_array[x_min:x_max, y_min:y_max] = warna
-                
-                # Gambar border gelap agar bangunan berdempetan dapat dibedakan
+
                 border_color = [max(0, c - 60) for c in warna]
                 if x_min < w: img_array[x_min, y_min:y_max] = border_color
                 if x_max > 0: img_array[x_max-1, y_min:y_max] = border_color
                 if y_min < h: img_array[x_min:x_max, y_min] = border_color
                 if y_max > 0: img_array[x_min:x_max, y_max-1] = border_color
-                
-                # Center dot terang untuk penanda pusat
-                if 0 <= px < w and 0 <= py < h:
-                    img_array[px, py] = [255, 255, 255]
-                
+
         # Bersihkan garis / teks lama
         for item in self.overlay_items:
             self.plot_widget.removeItem(item)
@@ -251,6 +262,20 @@ class PetaVisualWidget(QWidget):
                 self.plot_widget.addItem(line)
                 self.overlay_items.append(line)
 
+        # Gambar Kalibrasi Marker (Titik Putih)
+        if self.dashboard.calib_active and self.dashboard.calib_x >= 0 and self.dashboard.calib_y >= 0:
+            cx, cy = self.dashboard.calib_x, self.dashboard.calib_y
+            if 0 <= cx < w and 0 <= cy < h:
+                img_array[cx, cy] = [255, 255, 255]  # Titik putih
+                text_item = pg.TextItem("★", color='white', anchor=(0.5, 0.5))
+                text_item.setPos(cx + 0.5, cy + 0.5)
+                font = text_item.textItem.font()
+                font.setPointSize(14)
+                font.setBold(True)
+                text_item.setFont(font)
+                self.plot_widget.addItem(text_item)
+                self.overlay_items.append(text_item)
+
         self.image_item.setImage(img_array)
         
         if not self.has_auto_ranged:
@@ -292,6 +317,16 @@ class DashboardOtak(QMainWindow):
         self.beam_connections = []
         self.beam_history = []  # Menyimpan history (beams, connections, info)
         self.beam_history_index = -1
+
+        # Kalibrasi marker state
+        self.calib_active = False
+        self.calib_x = -1
+        self.calib_y = -1
+
+        # Offset Builder state
+        self.offset_active = False
+        self.offset_cat = None
+        self.category_offsets = self.load_offsets_auto()
 
         self.buat_antarmuka()
         self.start_adb()
@@ -398,7 +433,30 @@ class DashboardOtak(QMainWindow):
         elif key == Qt.Key_Escape:
             if self.mode_klik_peta: self.toggle_mode_klik()
             return
-        
+
+        # Kalibrasi Marker movement (Arrow keys) - PRIORITY
+        if self.calib_active:
+            if key == Qt.Key_Up:
+                self.calib_y += 1
+                self.update_calib_marker()
+                self.peta_widget.render_peta()
+                return
+            elif key == Qt.Key_Down:
+                self.calib_y -= 1
+                self.update_calib_marker()
+                self.peta_widget.render_peta()
+                return
+            elif key == Qt.Key_Left:
+                self.calib_x -= 1
+                self.update_calib_marker()
+                self.peta_widget.render_peta()
+                return
+            elif key == Qt.Key_Right:
+                self.calib_x += 1
+                self.update_calib_marker()
+                self.peta_widget.render_peta()
+                return
+
         # Navigasi peta (WASD / Arrow / Numpad)
         vb = self.peta_widget.plot_widget.getViewBox()
         view_rect = vb.viewRect()
@@ -412,6 +470,100 @@ class DashboardOtak(QMainWindow):
         elif key in (Qt.Key_Plus, Qt.Key_Equal): self.peta_widget.zoom_in()
         elif key == Qt.Key_Minus: self.peta_widget.zoom_out()
         else: super().keyPressEvent(event)
+
+    def toggle_calib_marker(self):
+        if not self.calib_active:
+            gd = self.map_env.game_data
+            pemain = gd.get("pemain", {})
+            self.calib_x = pemain.get("x", 0)
+            self.calib_y = pemain.get("y", 0)
+            self.calib_active = True
+            self.lbl_calib_status.setText("Marker: ON (Arrow Keys)")
+            self.lbl_calib_status.setStyleSheet("color: #00FF00; font-weight: bold; font-size: 11px;")
+            self.setFocus()
+        else:
+            self.calib_active = False
+            self.calib_x = -1
+            self.calib_y = -1
+            self.socket_worker.send_message("CALIB_MARK|-1,-1")
+            self.lbl_calib_status.setText("Marker: OFF")
+            self.lbl_calib_status.setStyleSheet("color: #888888; font-size: 11px;")
+        self.update_calib_marker()
+
+    def update_calib_marker(self):
+        self.lbl_calib_coords.setText(f"Posisi: {self.calib_x}, {self.calib_y}")
+        if self.mod_terhubung and self.calib_active:
+            self.socket_worker.send_message(f"CALIB_MARK|{self.calib_x},{self.calib_y}")
+
+    def move_calib(self, dx, dy):
+        if not self.calib_active:
+            return
+        self.calib_x += dx
+        self.calib_y += dy
+        self.update_calib_marker()
+        self.peta_widget.render_peta()
+
+    def toggle_offset_mode(self):
+        if not self.offset_active:
+            self.offset_active = True
+            self.offset_cat = None
+            self.lbl_offset_status.setText("Mode: AKTIF - Pilih kategori di tab kanan")
+            self.lbl_offset_status.setStyleSheet("color: #FF8800; font-weight: bold; font-size: 10px;")
+        else:
+            self.offset_active = False
+            self.offset_cat = None
+            self.lbl_offset_status.setText("Mode: OFF")
+            self.lbl_offset_status.setStyleSheet("color: #888888; font-size: 10px;")
+            self.lbl_offset_info.setText("Offset: 0, 0")
+
+    def move_offset(self, dx, dy):
+        if not self.offset_active or not self.offset_cat:
+            self.lbl_offset_status.setText("Pilih kategori dulu di tab kanan!")
+            return
+        if self.offset_cat not in self.category_offsets:
+            self.category_offsets[self.offset_cat] = [0, 0]
+        self.category_offsets[self.offset_cat][0] += dx
+        self.category_offsets[self.offset_cat][1] += dy
+        ox, oy = self.category_offsets[self.offset_cat]
+        self.lbl_offset_info.setText(f"Offset {self.offset_cat}: {ox}, {oy}")
+        self.peta_widget.render_peta()
+        self.save_offsets_auto()
+
+    def save_offsets_auto(self):
+        try:
+            with open("otak_offset.json", "w") as f:
+                json.dump(self.category_offsets, f)
+        except: pass
+
+    def load_offsets_auto(self):
+        try:
+            with open("otak_offset.json", "r") as f:
+                return json.load(f)
+        except: return {}
+
+    def _adjust_to_connection_point(self, coord, grid, w, h):
+        """
+        Adjust coordinate to be a valid connection point outside building.
+        If coordinate is already on empty tile (grid==0), keep it.
+        If on building/wall (grid>=1), find nearest empty tile.
+        """
+        x, y = int(coord[0]), int(coord[1])
+
+        if 0 <= x < w and 0 <= y < h and grid[x, y] == 0:
+            print(f"[Adjust] {coord} is already on empty tile - keep it")
+            return (x, y)
+
+        print(f"[Adjust] {coord} is on grid={grid[x,y] if 0<=x<w and 0<=y<h else 'OOB'}, searching...")
+        for dist in range(1, 4):
+            for dx in range(-dist, dist + 1):
+                for dy in range(-dist, dist + 1):
+                    nx, ny = x + dx, y + dy
+                    if 0 <= nx < w and 0 <= ny < h and grid[nx, ny] == 0:
+                        print(f"[Adjust] Found empty at ({nx}, {ny})")
+                        return (nx, ny)
+
+        print(f"[Adjust] No empty tile found, using original {coord}")
+        return (x, y)
 
     def simpan_state_history(self):
         state = {
@@ -555,27 +707,220 @@ class DashboardOtak(QMainWindow):
             QMessageBox.warning(self, "Gagal", f"Gagal memuat state (file tidak ditemukan).")
 
     def auto_suggest_rute(self):
-        gd = self.map_env.game_data
-        all_bore = gd["plasma_bore"]["lokasi"] + gd["large_plasma_bore"]["lokasi"]
-        if not all_bore or not gd["core_bastion"]["lokasi"]:
-            QMessageBox.warning(self, "Gagal", "Dibutuhkan Plasma Bore / Large Plasma Bore dan Core Bastion.")
+        """Auto-Assign Sources ke Sinks menggunakan Hungarian Algorithm."""
+        if not self.map_env.is_ready():
+            QMessageBox.warning(self, "Gagal", "Peta belum disinkronisasi. Klik 'Sinkronisasi' terlebih dahulu.")
             return
-        self.lbl_astar_log.setText("Menganalisis Auto Suggestion...")
-        self.lbl_astar_log.setStyleSheet("color: #FFFF00; font-weight: bold;")
-        best_dist = float('inf')
-        best_pair = None
-        for b in all_bore:
-            for c in gd["core_bastion"]["lokasi"]:
-                dist = abs(b[0] - c[0]) + abs(b[1] - c[1])
-                if dist < best_dist:
-                    best_dist = dist
-                    best_pair = (b, c)
-        if best_pair:
-            self.simpan_state_history()
-            self.titik_klik = [tuple(best_pair[0]), tuple(best_pair[1])]
-            self.update_waypoint_ui()
-            self.peta_widget.render_peta()
-            self.kalkulasi_saja()
+
+        gd = self.map_env.game_data
+        has_sources = any(gd.get(t, {}).get("jumlah", 0) > 0 for t in ["plasma_bore", "large_plasma_bore", "cliff_crusher", "impact_drill", "eruption_drill"])
+        has_sinks = any(gd.get(t, {}).get("jumlah", 0) > 0 for t in ["core_bastion", "silicon_furnace", "electrolyzer", "oxidation_chamber", "surge_crucible"])
+
+        if not has_sources or not has_sinks:
+            QMessageBox.warning(self, "Gagal", "Tidak ada Sources/Sinks yang terdeteksi.\nPastikan ada minimal 1 drill dan 1 crafter/core.")
+            return
+
+        grid = self.map_env.grid
+
+        existing_pairs = []
+        for i in range(0, len(self.titik_klik) - 1, 2):
+            if i + 1 < len(self.titik_klik):
+                existing_pairs.append((self.titik_klik[i], self.titik_klik[i + 1]))
+
+        for route in self.build_history:
+            if route and len(route) >= 2:
+                start = route[0].split(",")[:2]
+                end = route[-1].split(",")[:2]
+                try:
+                    existing_pairs.append(((int(start[0]), int(start[1])), (int(end[0]), int(end[1]))))
+                except: pass
+
+        for saved in self.saved_paths:
+            route = saved.get('rute', [])
+            if route and len(route) >= 2:
+                start = route[0].split(",")[:2]
+                end = route[-1].split(",")[:2]
+                try:
+                    existing_pairs.append(((int(start[0]), int(start[1])), (int(end[0]), int(end[1]))))
+                except: pass
+
+        auto = AutoAssign(gd, grid, existing_connections=existing_pairs)
+        results = auto.run()
+
+        if not results:
+            QMessageBox.information(self, "Info", "Tidak ada pasangan yang cocok (cek material requirements).")
+            return
+
+        self.simpan_state_history()
+        self.titik_klik = []
+        for r in results:
+            src_node = r.get('source_node')
+            sink_node = r.get('sink_node')
+            if src_node and sink_node:
+                self.titik_klik.extend([src_node, sink_node])
+
+        self.update_waypoint_ui()
+        self.peta_widget.render_peta()
+
+        detail = ", ".join([f"{r['source']['name'][:8]}->{r['sink']['name'][:8]}" for r in results[:3]])
+        if len(results) > 3:
+            detail += f" +{len(results)-3} more"
+        self.lbl_astar_log.setText(f"⚡ Auto-Assign: {len(results)} routes - {detail}")
+        self.lbl_astar_log.setStyleSheet("color: #00FF00; font-weight: bold;")
+
+    def run_auto_assign_tab(self):
+        """Auto-Assign dengan dedicated tab UI - menampilkan cost matrix dan results."""
+        if not self.map_env.is_ready():
+            QMessageBox.warning(self, "Gagal", "Peta belum disinkronisasi. Klik 'Sinkronisasi' terlebih dahulu.")
+            return
+
+        gd = self.map_env.game_data
+
+        preprocessor = AutoAssignPreprocessor(gd)
+        sources = preprocessor.identify_sources()
+        sinks = preprocessor.identify_sinks()
+
+        if not sources or not sinks:
+            QMessageBox.warning(self, "Gagal", "Tidak ada Sources/Sinks.\nPastikan ada minimal 1 drill dan 1 crafter.")
+            return
+
+        # Build cost matrix for display
+        n_src = len(sources)
+        n_sink = len(sinks)
+
+        # Hitung cost matrix
+        cost_matrix = []
+        src_names = [s['name'][:10] for s in sources]
+        sink_names = [sn['name'][:10] for sn in sinks]
+
+        print(f"\n[AutoAssign] {len(sources)} sources, {len(sinks)} sinks")
+
+        for src in sources:
+            src_node, _ = preprocessor.select_best_node(src['location'], src['size'], (0, 0), self.map_env.grid)
+            if not src_node:
+                src_node = src['location']
+            print(f"  Source {src['name']} @ {src['location']} -> node: {src_node}")
+
+            row = []
+            for sink in sinks:
+                sink_node, _ = preprocessor.select_best_node(sink['location'], sink['size'], src_node, self.map_env.grid)
+                if not sink_node:
+                    sink_node = sink['location']
+                cost = abs(src_node[0] - sink_node[0]) + abs(src_node[1] - sink_node[1])
+                row.append(cost)
+            cost_matrix.append(row)
+
+        # Display cost matrix
+        matrix_text = f"{'Source':<12} | " + " ".join([f"{n:>8}" for n in sink_names[:8]]) + "\n"
+        matrix_text += "-" * (12 + 2 + 8 * min(n_sink, 8)) + "\n"
+        for i, row in enumerate(cost_matrix):
+            row_str = " ".join([f"{c:>8}" for c in row[:8]])
+            matrix_text += f"{src_names[i]:<12} | {row_str}\n"
+
+        if n_sink > 8:
+            matrix_text += f"\n... +{n_sink - 8} more sinks"
+        self.txt_cost_matrix.setText(matrix_text)
+
+        # Run Hungarian algorithm (skip already-linked pairs)
+        existing_pairs = []
+
+        # 1. From current preview (titik_klik)
+        for i in range(0, len(self.titik_klik) - 1, 2):
+            if i + 1 < len(self.titik_klik):
+                existing_pairs.append((self.titik_klik[i], self.titik_klik[i + 1]))
+
+        # 2. From routes already built in game (build_history)
+        for route in self.build_history:
+            if route and len(route) >= 2:
+                start = route[0].split(",")[:2]
+                end = route[-1].split(",")[:2]
+                try:
+                    start_coord = (int(start[0]), int(start[1]))
+                    end_coord = (int(end[0]), int(end[1]))
+                    existing_pairs.append((start_coord, end_coord))
+                except:
+                    pass
+
+        # 3. From saved paths (comparison tab)
+        for saved in self.saved_paths:
+            route = saved.get('rute', [])
+            if route and len(route) >= 2:
+                start = route[0].split(",")[:2]
+                end = route[-1].split(",")[:2]
+                try:
+                    start_coord = (int(start[0]), int(start[1]))
+                    end_coord = (int(end[0]), int(end[1]))
+                    existing_pairs.append((start_coord, end_coord))
+                except:
+                    pass
+
+        print(f"[AutoAssign] Total existing connections: {len(existing_pairs)} (preview:{len(self.titik_klik)//2} + built:{len(self.build_history)} + saved:{len(self.saved_paths)})")
+
+        auto = AutoAssign(gd, self.map_env.grid, existing_connections=existing_pairs)
+        results = auto.run()
+
+        # Display results in scroll area
+        for i in range(self.scroll_aa_layout.count()):
+            w = self.scroll_aa_layout.itemAt(i).widget()
+            if w:
+                w.deleteLater()
+
+        if not results:
+            lbl_no = QLabel("Tidak ada pasangan cocok")
+            lbl_no.setStyleSheet("color: #FF4444; font-size: 11px;")
+            self.scroll_aa_layout.addWidget(lbl_no)
+            return
+
+        total_cost = 0
+        for r in results:
+            total_cost += r['cost']
+
+            src = r['source']
+            sink = r['sink']
+            mats = ", ".join(r.get('materials', [])) or "any"
+
+            card = QFrame()
+            card.setStyleSheet("background-color: #1a2235; border-radius: 4px; padding: 5px; margin-bottom: 5px;")
+            card_layout = QVBoxLayout(card)
+
+            lbl_src = QLabel(f"📥 {src['name']} @ ({src['location'][0]}, {src['location'][1]})")
+            lbl_src.setStyleSheet("color: #FF32C8; font-size: 10px;")
+            card_layout.addWidget(lbl_src)
+
+            lbl_mid = QLabel(f"   → {mats} →")
+            lbl_mid.setStyleSheet("color: #AAAAAA; font-size: 10px;")
+            card_layout.addWidget(lbl_mid)
+
+            lbl_sink = QLabel(f"📤 {sink['name']} @ ({sink['location'][0]}, {sink['location'][1]})")
+            lbl_sink.setStyleSheet("color: #00FF00; font-size: 10px;")
+            card_layout.addWidget(lbl_sink)
+
+            lbl_cost = QLabel(f"   Cost: {r['cost']}")
+            lbl_cost.setStyleSheet("color: #888888; font-size: 9px;")
+            card_layout.addWidget(lbl_cost)
+
+            self.scroll_aa_layout.addWidget(card)
+
+        # Summary label
+        lbl_total = QLabel(f"Total: {len(results)} routes, Cost: {total_cost}")
+        lbl_total.setStyleSheet("color: #00FF00; font-weight: bold; font-size: 11px; margin-top: 10px;")
+        self.scroll_aa_layout.addWidget(lbl_total)
+
+        # Auto-generate routes for A*
+        self.simpan_state_history()
+        self.titik_klik = []
+        for r in results:
+            src_node = r.get('source_node')
+            sink_node = r.get('sink_node')
+            if src_node and sink_node:
+                self.titik_klik.extend([src_node, sink_node])
+
+        self.update_waypoint_ui()
+        self.peta_widget.render_peta()
+
+        self.lbl_astar_log.setText(f"⚡ Auto-Assign: {len(results)} routes (cost={total_cost})")
+        self.lbl_astar_log.setStyleSheet("color: #00FF00; font-weight: bold;")
+        self.kalkulasi_saja()
 
     def minta_analisis_ai(self):
         """Meminta Phi-3 di Termux untuk menganalisis dan memberikan pairing logistik."""
@@ -643,6 +988,16 @@ class DashboardOtak(QMainWindow):
                     print(f"[AI-Debug] Koordinat di luar peta, dibuang: {p}")
             except (KeyError, IndexError, TypeError) as e:
                 print(f"[AI-Debug] Format pair tidak valid, dibuang: {p} ({e})")
+
+        # Adjust coordinates to connection points (outside building boundaries)
+        adjusted_pairs = []
+        grid = self.map_env.grid
+        for p in valid_pairs:
+            src = self._adjust_to_connection_point(p["source"], grid, w, h)
+            tgt = self._adjust_to_connection_point(p["target"], grid, w, h)
+            adjusted_pairs.append({"source": src, "target": tgt})
+            print(f"[AI-Debug] Adjusted: {p['source']} -> {src}, {p['target']} -> {tgt}")
+        valid_pairs = adjusted_pairs
         
         if not valid_pairs:
             self.lbl_astar_log.setText("❌ Semua koordinat dari AI tidak valid (di luar peta).")
@@ -662,9 +1017,6 @@ class DashboardOtak(QMainWindow):
         
         self.lbl_astar_log.setText(f"💡 AI ({len(valid_pairs)} pair): {reasoning}")
         self.lbl_astar_log.setStyleSheet("color: #00FF00; font-weight: bold;")
-        
-        # Langsung kalkulasi rute A*
-        self.kalkulasi_saja()
 
     def buat_antarmuka(self):
         main_widget = QWidget()
@@ -799,44 +1151,128 @@ class DashboardOtak(QMainWindow):
         self.lbl_estimasi.setStyleSheet("color: #AAAAAA; font-size: 11px; margin-top: 5px;")
         self.lbl_estimasi.setWordWrap(True)
         l_exec.addWidget(self.lbl_estimasi)
-        sidebar_layout.addWidget(f_exec)
 
-        # 4. MANAJEMEN STATE
-        f_adv = QFrame()
-        f_adv.setStyleSheet("QFrame { background-color: #1a2235; border-radius: 8px; }")
-        l_adv = QVBoxLayout(f_adv)
-        l_adv.setContentsMargins(10, 10, 10, 10)
-        l_adv.addWidget(QLabel("4. MANAJEMEN LANJUTAN"))
-        
         l_sl = QHBoxLayout()
-        btn_save = QPushButton("💾 Save State")
+        btn_save = QPushButton("💾 Save")
         btn_save.clicked.connect(self.simpan_ke_file)
         btn_save.setStyleSheet("background-color: #303b54; color: white; padding: 6px; border-radius: 5px;")
-        btn_load = QPushButton("📂 Load State")
+        btn_load = QPushButton("📂 Load")
         btn_load.clicked.connect(self.muat_dari_file)
         btn_load.setStyleSheet("background-color: #303b54; color: white; padding: 6px; border-radius: 5px;")
         l_sl.addWidget(btn_save)
         l_sl.addWidget(btn_load)
-        l_adv.addLayout(l_sl)
-        
-        btn_auto = QPushButton("⚡ Auto Suggestion Rute")
-        btn_auto.setStyleSheet("background-color: #8800AA; color: white; padding: 8px; border-radius: 5px; font-weight: bold;")
-        btn_auto.clicked.connect(self.auto_suggest_rute)
-        l_adv.addWidget(btn_auto)
-        
-        btn_ai = QPushButton("🤖 Minta Analisis AI Phi-3")
+        l_exec.addLayout(l_sl)
+
+        btn_ai = QPushButton("🤖 AI Planner")
         btn_ai.setStyleSheet("background-color: #FF00FF; color: white; padding: 8px; border-radius: 5px; font-weight: bold;")
         btn_ai.clicked.connect(self.minta_analisis_ai)
-        l_adv.addWidget(btn_ai)
-        
-        sidebar_layout.addWidget(f_adv)
+        l_exec.addWidget(btn_ai)
 
-        # 5. BEAM NODE PLANNER
+        sidebar_layout.addWidget(f_exec)
+
+        # 4. KALIBRASI MARKER
+        f_calib = QFrame()
+        f_calib.setStyleSheet("QFrame { background-color: #1a2235; border-radius: 8px; }")
+        l_calib = QVBoxLayout(f_calib)
+        l_calib.setContentsMargins(10, 10, 10, 10)
+        l_calib.addWidget(QLabel("4. KALIBRASI MARKER"))
+
+        self.lbl_calib_status = QLabel("Marker: OFF")
+        self.lbl_calib_status.setStyleSheet("color: #888888; font-size: 11px;")
+        l_calib.addWidget(self.lbl_calib_status)
+
+        self.lbl_calib_coords = QLabel("Posisi: -, -")
+        self.lbl_calib_coords.setStyleSheet("color: #AAAAAA; font-size: 11px;")
+        l_calib.addWidget(self.lbl_calib_coords)
+
+        btn_calib_toggle = QPushButton("🔵 Aktifkan Marker")
+        btn_calib_toggle.setStyleSheet("background-color: #0066CC; color: white; padding: 6px; border-radius: 5px; font-weight: bold;")
+        btn_calib_toggle.clicked.connect(self.toggle_calib_marker)
+        l_calib.addWidget(btn_calib_toggle)
+
+        l_calib_hint = QLabel("Atau gunakan tombol di bawah:")
+        l_calib_hint.setStyleSheet("color: #666666; font-size: 10px; font-style: italic;")
+        l_calib.addWidget(l_calib_hint)
+
+        l_calib_arrow = QHBoxLayout()
+        btn_up = QPushButton("↑")
+        btn_up.setFixedWidth(40)
+        btn_up.clicked.connect(lambda: self.move_calib(0, 1))
+        l_calib_arrow.addWidget(btn_up)
+        l_calib.addLayout(l_calib_arrow)
+
+        l_calib_mid = QHBoxLayout()
+        btn_left = QPushButton("←")
+        btn_left.setFixedWidth(40)
+        btn_left.clicked.connect(lambda: self.move_calib(-1, 0))
+        btn_down = QPushButton("↓")
+        btn_down.setFixedWidth(40)
+        btn_down.clicked.connect(lambda: self.move_calib(0, -1))
+        btn_right = QPushButton("→")
+        btn_right.setFixedWidth(40)
+        btn_right.clicked.connect(lambda: self.move_calib(1, 0))
+        l_calib_mid.addWidget(btn_left)
+        l_calib_mid.addWidget(btn_down)
+        l_calib_mid.addWidget(btn_right)
+        l_calib.addLayout(l_calib_mid)
+
+        sidebar_layout.addWidget(f_calib)
+
+        # 5. OFFSET BUILDER
+        f_offset = QFrame()
+        f_offset.setStyleSheet("QFrame { background-color: #1a2235; border-radius: 8px; }")
+        l_offset = QVBoxLayout(f_offset)
+        l_offset.setContentsMargins(10, 10, 10, 10)
+        l_offset.addWidget(QLabel("5. OFFSET BUILDER"))
+
+        self.lbl_offset_status = QLabel("Pilih kategori di list untuk adjust")
+        self.lbl_offset_status.setStyleSheet("color: #888888; font-size: 10px;")
+        self.lbl_offset_status.setWordWrap(True)
+        l_offset.addWidget(self.lbl_offset_status)
+
+        self.lbl_offset_info = QLabel("Offset: 0, 0")
+        self.lbl_offset_info.setStyleSheet("color: #AAAAAA; font-size: 11px;")
+        l_offset.addWidget(self.lbl_offset_info)
+
+        btn_offset_toggle = QPushButton("🔧 Aktifkan Offset Mode")
+        btn_offset_toggle.setStyleSheet("background-color: #FF8800; color: white; padding: 6px; border-radius: 5px; font-weight: bold;")
+        btn_offset_toggle.clicked.connect(self.toggle_offset_mode)
+        l_offset.addWidget(btn_offset_toggle)
+
+        l_offset_hint = QLabel("Pilih kategori di tab kanan, lalu geser")
+        l_offset_hint.setStyleSheet("color: #666666; font-size: 10px; font-style: italic;")
+        l_offset.addWidget(l_offset_hint)
+
+        l_off_arrows = QHBoxLayout()
+        btn_off_up = QPushButton("↑")
+        btn_off_up.setFixedWidth(40)
+        btn_off_up.clicked.connect(lambda: self.move_offset(0, 1))
+        l_off_arrows.addWidget(btn_off_up)
+        l_offset.addLayout(l_off_arrows)
+
+        l_off_mid = QHBoxLayout()
+        btn_off_left = QPushButton("←")
+        btn_off_left.setFixedWidth(40)
+        btn_off_left.clicked.connect(lambda: self.move_offset(-1, 0))
+        btn_off_down = QPushButton("↓")
+        btn_off_down.setFixedWidth(40)
+        btn_off_down.clicked.connect(lambda: self.move_offset(0, -1))
+        btn_off_right = QPushButton("→")
+        btn_off_right.setFixedWidth(40)
+        btn_off_right.clicked.connect(lambda: self.move_offset(1, 0))
+        l_off_mid.addWidget(btn_off_left)
+        l_off_mid.addWidget(btn_off_down)
+        l_off_mid.addWidget(btn_off_right)
+        l_offset.addLayout(l_off_mid)
+
+        sidebar_layout.addWidget(f_offset)
+
+        # 6. BEAM NODE PLANNER
         f_beam = QFrame()
         f_beam.setStyleSheet("QFrame { background-color: #1a2235; border-radius: 8px; }")
         l_beam = QVBoxLayout(f_beam)
         l_beam.setContentsMargins(10, 10, 10, 10)
-        l_beam.addWidget(QLabel("5. BEAM NODE PLANNER"))
+        l_beam.addWidget(QLabel("6. BEAM NODE PLANNER"))
         
         self.lbl_beam_info = QLabel("Siap menganalisis jaringan daya.")
         self.lbl_beam_info.setStyleSheet("color: #AAAAAA; font-size: 11px;")
@@ -948,6 +1384,54 @@ class DashboardOtak(QMainWindow):
         self.scroll_area.setWidget(self.scroll_content)
         t_unit_layout.addWidget(self.scroll_area)
         self.tabs_kanan.addTab(tab_unit, "Pencarian Unit")
+
+        # TAB AUTO-ASSIGN (dedicated tab)
+        tab_auto = QWidget()
+        t_auto_layout = QVBoxLayout(tab_auto)
+        t_auto_layout.setContentsMargins(10, 10, 10, 10)
+
+        lbl_aa_title = QLabel("⚡ AUTO-ASSIGN")
+        lbl_aa_title.setStyleSheet("font-weight: bold; color: #00FF00; font-size: 14px;")
+        t_auto_layout.addWidget(lbl_aa_title)
+
+        lbl_aa_hint = QLabel("Otomatis pasangkan Sources → Sinks\nmenggunakan Hungarian Algorithm")
+        lbl_aa_hint.setStyleSheet("color: #888888; font-size: 10px;")
+        lbl_aa_hint.setWordWrap(True)
+        t_auto_layout.addWidget(lbl_aa_hint)
+
+        btn_run_aa = QPushButton("▶ Jalankan Auto-Assign")
+        btn_run_aa.setStyleSheet("background-color: #8800AA; color: white; padding: 12px; font-weight: bold; border-radius: 5px;")
+        btn_run_aa.clicked.connect(self.run_auto_assign_tab)
+        t_auto_layout.addWidget(btn_run_aa)
+
+        t_auto_layout.addWidget(QLabel(""))
+
+        lbl_cost_title = QLabel("Cost Matrix:")
+        lbl_cost_title.setStyleSheet("color: #AAAAAA; font-size: 11px; font-weight: bold;")
+        t_auto_layout.addWidget(lbl_cost_title)
+
+        self.txt_cost_matrix = QLabel("Belum ada data")
+        self.txt_cost_matrix.setStyleSheet("color: #666666; font-family: monospace; font-size: 9px; background-color: #121826; padding: 5px;")
+        self.txt_cost_matrix.setWordWrap(False)
+        self.txt_cost_matrix.setMinimumHeight(100)
+        t_auto_layout.addWidget(self.txt_cost_matrix)
+
+        t_auto_layout.addWidget(QLabel(""))
+
+        lbl_result_title = QLabel("Assignments:")
+        lbl_result_title.setStyleSheet("color: #AAAAAA; font-size: 11px; font-weight: bold;")
+        t_auto_layout.addWidget(lbl_result_title)
+
+        self.scroll_aa_result = QScrollArea()
+        self.scroll_aa_result.setWidgetResizable(True)
+        self.scroll_aa_result.setStyleSheet("border: none; background-color: #121826;")
+        self.scroll_aa_content = QWidget()
+        self.scroll_aa_layout = QVBoxLayout(self.scroll_aa_content)
+        self.scroll_aa_layout.setAlignment(Qt.AlignTop)
+        self.scroll_aa_result.setWidget(self.scroll_aa_content)
+        t_auto_layout.addWidget(self.scroll_aa_result)
+
+        self.tabs_kanan.addTab(tab_auto, "Auto-Assign")
 
         # TAB 2: PATH COMPARISON
         tab_komp = QWidget()
@@ -1152,6 +1636,11 @@ class DashboardOtak(QMainWindow):
         for i in range(0, len(self.titik_klik) - 1, 2):
             pairs.append((self.titik_klik[i], self.titik_klik[i + 1]))
 
+        print(f"[Debug-AStar] Jumlah pairs: {len(pairs)}")
+        for i, (a, b) in enumerate(pairs[:3]):
+            print(f"[Debug-AStar] Pair {i+1}: {a} -> {b}")
+        print(f"[Debug-AStar] Map grid: {self.map_env.width}x{self.map_env.height}")
+
         self.optimizer_worker = LogisticsOptimizer(self.map_env, pairs)
         self.optimizer_worker.initial_solution.connect(self._on_initial_solution)
         self.optimizer_worker.improved_solution.connect(self._on_improved_solution)
@@ -1162,6 +1651,16 @@ class DashboardOtak(QMainWindow):
     def _on_initial_solution(self, instructions, score):
         """Phase 1 selesai: tampilkan solusi kasar."""
         self.rute_terakhir = instructions
+        print(f"[Debug-AStar] Hasil: {len(instructions)} instructions")
+        if instructions:
+            print(f"[Debug-AStar] Contoh: {instructions[:5]}")
+            print(f"[Debug-AStar] Pertama: {instructions[0]}")
+            print(f"[Debug-AStar] Terakhir: {instructions[-1]}")
+            last_coord = instructions[-1].split(",")[:2]
+            print(f"[Debug-AStar] akhir_coords: {last_coord}")
+            if len(self.titik_klik) >= 2:
+                target = self.titik_klik[1]
+                print(f"[Debug-AStar] target_seharusnya: {target}")
         self.lbl_astar_log.setText(f"Phase 1: {len(instructions)} duct (skor={score:.0f}). Mengoptimasi...")
         self.lbl_astar_log.setStyleSheet("color: #FFFF00; font-weight: bold;")
         self.peta_widget.render_peta()
@@ -1264,8 +1763,15 @@ class DashboardOtak(QMainWindow):
         for key, btn in self.menu_buttons.items():
             if key == kategori: btn.setStyleSheet("background-color: #0066CC; color: white;")
             else: btn.setStyleSheet("background-color: #1a2235; color: white;")
-        self.cache_tampilan = "" 
+        self.cache_tabilitas = ""
         self.refresh_list_data()
+
+        # If offset mode is active, set the offset category
+        if self.offset_active:
+            self.offset_cat = kategori
+            current_offset = self.category_offsets.get(kategori, [0, 0])
+            self.lbl_offset_info.setText(f"Offset {kategori}: {current_offset[0]}, {current_offset[1]}")
+            self.lbl_offset_status.setText(f"Kategori: {kategori} - Gunakan tombol untuk geser")
 
     def update_gui_loop(self):
         if getattr(self, 'adb_selesai', False):

@@ -24,4 +24,10 @@ Thumbs.db
 
 # Project specific
 otak_save_state.json
+otak_offset.json
 *.log
+
+# Mindustry mod files (generated)
+*.apk
+*.jar
+build/

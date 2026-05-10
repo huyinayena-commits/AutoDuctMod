@@ -18,6 +18,8 @@ let mapW = 0, mapH = 0, currentMapY = 0;
 // Variabel Highlight Visual
 let hlStartX = -1, hlStartY = -1;
 let hlEndX = -1, hlEndY = -1;
+let calibX = -1, calibY = -1; // Variabel Kalibrasi Map
+
 
 // Variabel Antrean Bangunan & Hapus
 let buildQueue = [];
@@ -162,6 +164,12 @@ function connectToPC() {
                             if (parts[0] == "1") { hlStartX = parseInt(parts[1]); hlStartY = parseInt(parts[2]); }
                             else if (parts[0] == "2") { hlEndX = parseInt(parts[1]); hlEndY = parseInt(parts[2]); }
                         }
+                        // Menerima perintah Marker Kalibrasi Map
+                        else if (teks.startsWith("CALIB_MARK|")) {
+                            let parts = teks.substring(11).split(",");
+                            calibX = parseInt(parts[0]);
+                            calibY = parseInt(parts[1]);
+                        }
                         // Menerima antrean bangun Duct/Bridge (langsung bangun + preview)
                         else if (teks.startsWith("BUILD_PATH|")) {
                             let rawData = teks.substring(11);
@@ -276,6 +284,14 @@ Events.run(Trigger.draw, function () {
         Draw.color(Color.valueOf("d4f0ff"));
         Draw.alpha(0.8 + Math.sin(Time.time / 5) * 0.2);
         Lines.square(hlEndX * 8, hlEndY * 8, 4);
+    }
+    
+    // Highlight Kalibrasi (Kotak Putih Terang)
+    if (calibX != -1 && calibY != -1) {
+        Draw.color(Color.white);
+        Draw.alpha(0.9 + Math.sin(Time.time / 3) * 0.1);
+        Lines.square(calibX * 8, calibY * 8, 4.5);
+        Fill.square(calibX * 8, calibY * 8, 1.5); // Dot di tengah
     }
 
     // === RENDER PATH PREVIEW (Jalur Kalkulasi) ===
